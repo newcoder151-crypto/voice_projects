@@ -2,15 +2,24 @@
 
     python scripts/download_models.py [--config config/settings.yaml]
 
-The Silero VAD model needs no download: it ships inside the silero-vad pip package.
+Shows a progress bar (large-v3 is about 3 GB). If it is interrupted, run it again: partial
+downloads resume. The Silero VAD model needs no download: it ships inside the silero-vad package.
 """
 import argparse
+import os
 import sys
 from pathlib import Path
+
+# This script is the one place that needs the internet, so lift any offline switch.
+os.environ.pop("HF_HUB_OFFLINE", None)
+os.environ.pop("TRANSFORMERS_OFFLINE", None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from voice.config import Config  # noqa: E402
+
+# Same files faster-whisper itself fetches for a model.
+ALLOW_PATTERNS = ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"]
 
 
 def main() -> int:
@@ -19,16 +28,28 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = Config.load(args.config)
-    name = cfg.get("asr.model_name")
+    name = str(cfg.get("asr.model_name"))
     target = cfg.path("asr.model_path")
     target.mkdir(parents=True, exist_ok=True)
 
-    from faster_whisper.utils import download_model
+    import huggingface_hub
+    from faster_whisper.utils import _MODELS  # model name -> Hugging Face repo
 
-    print(f"Downloading '{name}' to {target} ...")
-    download_model(name, output_dir=str(target))
-    files = sorted(p.name for p in target.iterdir())
+    repo_id = name if "/" in name else _MODELS.get(name)
+    if repo_id is None:
+        print(f"ERROR: unknown model '{name}'. Choose one of: {', '.join(_MODELS)}", file=sys.stderr)
+        return 1
+
+    print(f"Downloading {repo_id} to {target}")
+    print("Progress bars appear below; large-v3 is about 3 GB. Re-run if interrupted (it resumes).")
+    huggingface_hub.snapshot_download(repo_id, local_dir=str(target), allow_patterns=ALLOW_PATTERNS)
+
+    files = sorted(p.name for p in target.iterdir() if p.is_file())
     print("Done. Files:", ", ".join(files))
+    if "model.bin" not in files:
+        print("ERROR: model.bin is missing, the download did not complete. Run the script again.", file=sys.stderr)
+        return 1
+    print("Next: python scripts/check_offline.py, then ./start.sh --help")
     return 0
 
 

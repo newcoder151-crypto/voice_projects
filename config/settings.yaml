@@ -2,76 +2,258 @@
 # Relative paths are resolved from the project root (the folder that contains config/).
 
 paths:
-  state_dir: data/state          # remembers which audio files are already processed
+  state_dir: data/state # remembers which audio files are already processed
   log_dir: logs
 
 logging:
-  level: INFO
+  level: INFO # set DEBUG to also see every phrase Whisper heard and why one was ignored
+  library_level: WARNING # level for faster_whisper's own messages (set INFO to see them)
   max_bytes: 5000000
   backup_count: 5
 
 asr:
   # large-v3 is the most accurate and wants a GPU. If the target turns out to have no GPU,
   # use a smaller model (e.g. small.en for English only, or medium) and change both lines below.
-  model_name: large-v3           # only used by scripts/download_models.py on the staging machine
+  model_name: large-v3 # only used by scripts/download_models.py on the staging machine
   model_path: models/asr/faster-whisper-large-v3
-  device: auto                   # auto = GPU if one is found, otherwise CPU; or force cuda / cpu
+  device: auto # auto = GPU if one is found, otherwise CPU; or force cuda / cpu
   device_index: 0
-  compute_type: auto             # auto picks the best type for the device (float16 on GPU)
+  # large-v3 in float16 needs about 5 GB of GPU memory. int8_float16 needs about half of that
+  # with almost no loss of accuracy. Use float16 only if you have plenty of GPU memory.
+  compute_type: int8_float16
   beam_size: 5
-  language: null                 # null = auto-detect; per-project values below override this
-  file_vad:                      # VAD used by faster-whisper for audio files
+  temperature: [0.0] # no random re-sampling: repeatable text and fewer invented sentences
+  no_speech_threshold: 0.6
+  log_prob_threshold: -1.0
+  compression_ratio_threshold: 2.4
+  filters: # extra checks that remove text Whisper invents on silence and noise
+    dial:
+      max_no_speech_prob: 0.5 # drop a phrase that Whisper itself thinks is not speech
+      min_avg_logprob: -1.0 # drop low-confidence phrases
+      max_compression_ratio: 2.4 # drop repetitive text
+      loop_filter: true # drop 'look look look look' and repeated sentences
+      blocklist: [] # phrases that are never real, e.g. ["thanks for watching"]
+    transcribe: # gentler for transcription: real, noisy speech must survive
+      max_no_speech_prob: 0.7
+      min_avg_logprob: -1.5
+      max_compression_ratio: 2.6
+      loop_filter: true
+      blocklist:
+        [
+          "thanks for watching",
+          "thank you for watching",
+          "please subscribe",
+          "like and subscribe",
+          "subtitles by",
+          "amara org",
+        ]
+  best_of: 1 # sampled candidates when Whisper retries a doubtful segment (library default 5 uses much more GPU memory)
+  oom_fallback: # tried in order if the GPU still runs out of memory during a run
+    - { compute_type: int8, beam_size: 1 }
+    - { device: cpu, compute_type: int8, beam_size: 1 }
+  language: null # null = auto-detect; per-project values below override this
+  file_vad: # VAD used by faster-whisper for audio files
     threshold: 0.5
     min_speech_duration_ms: 250
     min_silence_duration_ms: 500
     speech_pad_ms: 200
 
+progress:
+  enabled: true
+  min_audio_seconds: 60 # show a progress bar for audio files at least this long
+  live_meter: true # microphone level + status line in live mode (terminal only)
+
 files:
   extensions: [.wav, .mp3, .m4a, .flac, .ogg, .opus, .aac, .wma, .mp4]
   poll_seconds: 5
-  settle_seconds: 2              # ignore files modified more recently than this (still being copied)
+  settle_seconds: 2 # ignore files modified more recently than this (still being copied)
   max_retries: 3
 
 live:
-  source: microphone             # microphone | stream
-  sample_rate: 16000             # Silero VAD supports 16000 or 8000
-  frame_samples: 512             # 512 samples at 16 kHz (32 ms) is what Silero VAD expects
-  microphone_device: null        # null = system default input; or a device index / name
-  stream_url: ""                 # used when source = stream (any URL ffmpeg can read)
-  ffmpeg_path: ffmpeg
-  ffmpeg_input_args: []          # extra ffmpeg input options for the stream, e.g. ["-rtsp_transport", "tcp"]
-  vad:
-    threshold: 0.5
-    min_silence_ms: 500          # silence that closes a phrase
-    speech_pad_ms: 100
-  pre_roll_ms: 300               # audio kept from before speech was detected
-  min_speech_ms: 250             # sounds with less actual speech than this are dropped (padding not counted)
-  max_utterance_sec: 20          # force a flush if someone talks without a pause
+  source: rtp # rtp | microphone | stream
+  sample_rate: 16000 # the voice activity model needs 16000
+  frame_samples: 512 # 512 samples at 16 kHz (32 ms), what the voice activity model expects
+  microphone_device: null # null = system default input; or a device index / name
+  microphone_latency: high # PortAudio latency: low | high (high is safer on a busy machine)
+  # source = stream: pull an RTSP / HTTP / HLS / UDP stream instead of listening for RTP.
+  stream_backend: pyav # pyav = FFmpeg libraries bundled in the PyAV package (nothing to install); ffmpeg = external ffmpeg program
+  stream_url: "" # for example rtsp://user:password@host:port/path
+  stream_format: null # optional hint for pyav, e.g. mpegts for a udp:// stream
+  stream_options: {} # pyav options, e.g. {rtsp_transport: tcp}
+  stream_timeout_seconds: 10
+  stream_reconnect_seconds: 3 # reconnect after a lost stream; 0 = stop (use 0 for finite sources such as files)
+  ffmpeg_path: ffmpeg # only for stream_backend: ffmpeg
+  ffmpeg_input_args: [] # only for stream_backend: ffmpeg, e.g. ["-rtsp_transport", "tcp"]
+  rtp: # used when source = rtp: this program is the RTP/UDP server
+    host: 0.0.0.0 # address to listen on (0.0.0.0 = every network interface)
+    port: 5004 # UDP port the sender must send to (dial and transcribe override it below)
+    mode: rtp # rtp = RTP packets; raw = bare PCM datagrams without an RTP header
+    codecs: # RTP payload type -> codec and the sample rate of that stream
+      0: { codec: pcmu, rate: 8000 } # G.711 mu-law, the usual telephone codec
+      8: { codec: pcma, rate: 8000 } # G.711 A-law
+      9: { codec: g722, rate: 16000 } # G.722 wideband (RTP clock is 8000, the audio itself is 16 kHz)
+      96: { codec: l16, rate: 16000 } # 16-bit PCM in a dynamic payload type; set rate to what the sender uses
+      97: { codec: opus, rate: 48000, channels: 2 } # Opus (RTP always says 48000/2); dynamic payload type, match your sender
+    raw: { codec: pcm_s16le, rate: 16000 } # format of the datagrams when mode = raw
+    receive_buffer_bytes: 1048576
+    stream_switch_seconds: 2 # a different sender is accepted after this long without packets
+    max_gap_fill_ms: 200 # short packet losses are filled with silence to keep timing
+  vad: # voice activity detection (Silero model inside faster-whisper, no torch)
+    threshold: 0.5 # speech probability that starts a phrase
+    min_silence_ms: 500 # silence that closes a phrase
+    min_speech_frames: 2 # frames above the threshold before speech starts (a single blip is ignored)
+    idle_reset_seconds: 30 # reset the model state after this much continuous non-speech
+  pre_roll_ms: 300 # audio kept from before speech was detected
+  min_speech_ms: 250 # sounds with less actual speech than this are dropped (padding not counted)
+  min_loudness_db: -45 # phrases quieter than this (dBFS, louder parts) are noise and are not transcribed; null = off
+  max_utterance_sec: 20 # force a flush if someone talks without a pause
+  max_lag_seconds: 1.5 # if processing falls this far behind real time, old audio is skipped
+  max_pending_phrases: 8 # phrases waiting for recognition; the oldest is dropped beyond this
 
-dial:                            # Project 1: voice dial
+dial: # Project 1: voice dial
+  rtp:
+    port: 5004 # UDP port for the audio that carries dial commands
   input_dir: data/dial/input
-  language: en
-  initial_prompt: null           # optional Whisper hint, e.g. "Dial 9 8 7 6 5 4 3 2 1 0."
-  triggers: [dial, call, phone]
-  require_trigger: true          # only numbers spoken after a trigger word are sent
+  # Protocol:  "Dial 8783987359 Connect"  -> UDP message 018783987359   (opcode 01 + number)
+  #            "Disconnect"               -> UDP message 02             (opcode 02)
+  # "Connect" is optional: a number without it is sent after number_timeout_seconds of silence.
+  language: en # Indian English is English; forcing it stops language-guessing errors
+  initial_prompt: null # leave empty: a prompt makes Whisper repeat it on silence and noise
+  words: # what the speaker says (add accent variants if Whisper writes them differently)
+    dial: [dial]
+    connect: [connect]
+    disconnect: [disconnect]
+  fuzzy_cutoff: 0.8 # also accept close misspellings (0 = only the words above and dials/dialed...)
+  # words are quoted because YAML reads a bare  on / off / yes / no  as true / false
+  filler_words:
+    [
+      "the",
+      "number",
+      "to",
+      "please",
+      "on",
+      "at",
+      "this",
+      "mobile",
+      "phone",
+      "is",
+      "uh",
+      "um",
+      "er",
+      "ah",
+      "a",
+      "of",
+      "for",
+    ]
+  opcodes:
+    dial: "01" # sent in front of the number
+    disconnect: "02" # sent alone
+  number_timeout_seconds: 3 # silence that ends a number when "connect" was not spoken
+  dial_timeout_seconds: 8 # "dial" with no digits after it is forgotten after this long
+  send_after_digits: null # e.g. 10 = send as soon as 10 digits were heard (null = wait for connect / silence)
   min_digits: 3
   max_digits: 15
-  allow_plus: true               # "plus nine one ..." becomes +91...
-  number_pattern: null           # optional regex the final number must match, e.g. "^\\+?[0-9]{10,13}$"
-  dedupe_seconds: 5              # do not send the same number twice within this time
+  number_pattern: null # optional regex the final number must match, e.g. "^[0-9]{10}$"
+  min_confidence: 0.5 # a phrase with a dial command is ignored if Whisper is less sure than this
+  max_digits_per_second: 6 # more digits than people can speak in that time means noise, not speech
+  dedupe_seconds: 5 # the same message is not sent twice within this time
   udp:
-    host: 127.0.0.1              # CHANGE: address of the receiver on the network
-    port: 9000                   # CHANGE: port of the receiver
-    # Default message is the bare number, e.g. 9876543210 or +919876543210 (UTF-8 text).
-    # Change it if the receiver wants another format, e.g. "DIAL {number}" or "{number}\n".
-    payload_template: "{number}"
-
+    host: 127.0.0.1 # CHANGE: address of the receiver on the network
+    port: 9000 # CHANGE: port of the receiver
+    dial_template: "{opcode}{number}" # 01 + number
+    disconnect_template: "{opcode}" # 02
     encoding: utf-8
-    dry_run: false               # true = log the message instead of sending it
+    dry_run: false # true = log the message instead of sending it
 
-transcribe:                      # Project 2: transcription to files
+transcribe: # Project 2: transcription to files
+  rtp:
+    port: 5006 # separate port so both projects can run at the same time
   input_dir: data/transcribe/input
   output_dir: data/transcribe/output
-  language: null                 # null = auto-detect
+  language: null # null = auto-detect
   initial_prompt: null
   timestamps_in_txt: true
+
+# ---------------------------------------------------------------------------------------------
+# OC <-> AI module interface (IRS 9222 074 361 32, section 22). `./start.sh server` uses it.
+# Values marked CONFIRM are assumptions (not given yet): check them against the IRS and change them here.
+# ---------------------------------------------------------------------------------------------
+protocol:
+  byte_order: big # big | little, for every number in every message
+  length_counts: whole_message # Message Length = the length of the entire message (header + payload)
+  on_length_mismatch: warn # a wrong Message Length: reject | warn | ignore
+  ids: # CSCI_ID values
+    ai_module: 226 # this AI module: requests must be addressed to it, and it is the Source ID of responses
+    oc: 221 # the OC; only used as the response Destination ID if destination_id_from_request is false
+  header: # the same four fields start every message, in this order on the wire
+    message_length_field: message_length
+    message_id_field: message_id
+    source_id_field: source_id
+    destination_id_field: destination_id
+    fields:
+      - { name: source_id, type: uint, size: 1 } # Source ID (CSCI_ID, 221 for the OC); CONFIRM size: 1 byte
+      - { name: destination_id, type: uint, size: 1 } # Destination ID (CSCI_ID, 226 for the AI module); CONFIRM size: 1 byte
+      - { name: message_length, type: uint, size: 2 } # Message Length, 2 bytes
+      - { name: message_id, type: uint, size: 1 } # Message ID (120 / 121); CONFIRM size: 1 byte
+  messages: # the payload that follows the header, one layout per message id
+    dial_request: # OC_AI_MODULE_DIAL_REQUEST (OC -> AI module)
+      id: 120
+      fields:
+        - { name: oc_ip, type: ip4 } # OC Self IP Address, 4 bytes
+        - { name: command, type: uint, size: 1 } # Command, 1 byte: 1 = start, 2 = stop (see server.control.request_actions)
+    dial_response: # AI_MODULE_OC_DIAL_RESPONSE (AI module -> OC)
+      id: 121
+      fields:
+        - { name: oc_ip, type: ip4 } # OC IP Address, 4 bytes: copied from the request
+        - { name: command, type: uint, size: 1 } # Command, 1 byte: ok = 1, not ok = 2
+        - { name: response_code, type: uint, size: 1 } # Response Code, 1 byte: ok = 1, not ok = 2
+        - { name: dial_number_length, type: uint, size: 1 } # Dial Number Length (number of digits); CONFIRM size: 1 byte; filled in automatically
+        - {
+            name: dial_number,
+            type: digits,
+            length_field: dial_number_length,
+            encoding: ascii,
+            length_unit: digits,
+          } # Dial Number; ascii or bcd
+  commands: # values of the Command field in a response
+    ok: 1
+    not_ok: 2
+    # Optional: give a dialled number or a spoken "Disconnect" their own Command value (they use ok until you add these)
+    # dial: 1
+    # disconnect: 1
+  response_codes: # values of the Response Code field in a response
+    ok: 1
+    not_ok: 2
+    # Optional: give a dialled number or a spoken "Disconnect" their own Response Code (they use ok until you add these)
+    # dial: 1
+    # disconnect: 1
+
+server:
+  control: # the first server: receives OC_AI_MODULE_DIAL_REQUEST
+    host: 0.0.0.0
+    port: 7000 # CONFIRM: UDP port the OC sends requests to
+    workers: 4 # threads that handle requests
+    check_destination_id: true # ignore messages whose Destination ID is not protocol.ids.ai_module
+    request_actions: # what the Command in a request makes the AI module do: start | stop
+      1: start # begin listening to this OC's voice
+      2: stop # stop listening to this OC's voice
+  voice: # the second server (multi-threaded): receives the voice, transcribes, dials
+    host: 0.0.0.0
+    port: 5004 # UDP port the voice (RTP) is sent to; codecs are live.rtp.codecs
+    max_sessions: 8 # OCs served at the same time (one session each)
+    session_timeout_seconds: 300 # a session with no audio for this long is closed
+    close_when_idle_seconds: 0 # close this server after no sessions for this long (0 = keep it open); it reopens on the next request
+    audio_matching: sender_ip # sender_ip = audio from the OC's IP (or the IP its request came from); latest_session = any audio belongs to the newest session
+  response: # AI_MODULE_OC_DIAL_RESPONSE
+    destination: payload_ip # payload_ip = OC Self IP Address from the request + oc_port; request_source = the address the request came from
+    oc_port: 51435 # CONFIRM: UDP port on the OC that receives responses
+    destination_id_from_request: true # Destination ID = the Source ID the OC sent (221), so it is echoed back; false = protocol.ids.oc
+    ack_unknown_command: true # a request with an unknown Command is answered with not ok / not ok
+    ack_requests: true # a start or stop that worked is answered with ok / ok and no number; false = no answer
+
+rtp_test_sender: # defaults for scripts/send_rtp.py (a test tool that plays an audio file as RTP)
+  host: 127.0.0.1 # machine running the project
+  codec: pcmu # pcmu | l16
+  payload_type: 0 # must be listed in live.rtp.codecs
+  rate: 8000
+  packet_ms: 20

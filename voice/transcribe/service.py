@@ -12,6 +12,8 @@ log = logging.getLogger(__name__)
 
 
 class TranscribeService:
+    PROFILE = "transcribe"  # selects asr.filters.transcribe
+
     def __init__(self, cfg: Config, transcriber):
         self._transcriber = transcriber
         self._out_dir = cfg.path("transcribe.output_dir")
@@ -21,14 +23,17 @@ class TranscribeService:
         self._session: LiveSession | None = None
 
     def process_file(self, path: Path) -> tuple[Path, Path]:
-        segments = self._transcriber.transcribe_file(path, language=self._language, initial_prompt=self._prompt)
+        segments = self._transcriber.transcribe_file(
+            path, language=self._language, initial_prompt=self._prompt, profile=self.PROFILE
+        )
         txt_path, json_path = write_file_transcript(self._out_dir, Path(path), segments, self._with_times)
         log.info("%s -> %s (%d segments)", Path(path).name, txt_path.name, len(segments))
         return txt_path, json_path
 
     def handle_utterance(self, utterance: Utterance) -> None:
         segments = self._transcriber.transcribe_array(
-            utterance.audio, offset=utterance.start, language=self._language, initial_prompt=self._prompt
+            utterance.audio, offset=utterance.start, language=self._language,
+            initial_prompt=self._prompt, profile=self.PROFILE,
         )
         if not segments:
             return

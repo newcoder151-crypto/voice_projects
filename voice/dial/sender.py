@@ -1,4 +1,4 @@
-"""Sends the dialled number as a UDP message to the host and port from config."""
+"""Sends dial-protocol messages as UDP datagrams to the host and port from config."""
 from __future__ import annotations
 
 import logging
@@ -14,13 +14,11 @@ class UdpSender:
         self,
         host: str,
         port: int,
-        payload_template: str = "{number}",
         encoding: str = "utf-8",
         dry_run: bool = False,
         dedupe_seconds: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
     ):
-        self._template = payload_template
         self._encoding = encoding
         self._dry_run = dry_run
         self._dedupe = dedupe_seconds
@@ -31,21 +29,25 @@ class UdpSender:
         self._address = address
         self._sock = None if dry_run else socket.socket(family, socktype, proto)
 
-    def send(self, number: str) -> bool:
-        """Send the number. Returns False if it was skipped as a recent duplicate."""
+    def send(self, message: str) -> bool:
+        """Send one message. Returns False if the same message was sent a moment ago."""
         now = self._clock()
-        last = self._last_sent.get(number)
+        last = self._last_sent.get(message)
         if last is not None and now - last < self._dedupe:
-            log.info("Skipping duplicate number %s (sent %.1fs ago)", number, now - last)
+            log.info("Skipping duplicate message %s (sent %.1fs ago)", message, now - last)
             return False
-        payload = self._template.format(number=number).encode(self._encoding)
+        payload = message.encode(self._encoding)
         if self._dry_run:
             log.info("DRY RUN: would send %r to %s", payload, self._target)
         else:
             self._sock.sendto(payload, self._address)
             log.info("Sent %r to %s", payload, self._target)
-        self._last_sent[number] = now
+        self._last_sent[message] = now
         return True
+
+    def forget_recent(self) -> None:
+        """Allow the same message to be sent again at once (used after a disconnect)."""
+        self._last_sent.clear()
 
     def close(self) -> None:
         if self._sock is not None:

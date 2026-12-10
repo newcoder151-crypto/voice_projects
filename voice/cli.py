@@ -4,6 +4,7 @@
   python -m voice dial watch
   python -m voice dial live
   python -m voice transcribe file|watch|live      (same modes)
+  python -m voice server                          OC interface: control server + voice server
 """
 from __future__ import annotations
 
@@ -11,10 +12,11 @@ import argparse
 import logging
 import os
 import signal
+import sys
 import threading
 from pathlib import Path
 
-from voice.config import Config
+from voice.config import Config, ConfigError
 from voice.files import ProcessedState, list_audio_files, watch_directory
 from voice.logging_setup import setup_logging
 
@@ -32,6 +34,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         file_cmd.add_argument("path", type=Path)
         sub.add_parser("watch", help="process new files in the input folder as they appear")
         sub.add_parser("live", help="listen to live audio")
+    server = projects.add_parser("server", help="OC interface: listen for OC requests, open the voice server, answer in IRS format")
+    server.set_defaults(mode=None)
     return parser.parse_args(argv)
 
 
@@ -49,6 +53,15 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
     args = parse_args(argv)
+    try:
+        return _run(args)
+    except (ConfigError, FileNotFoundError, ValueError) as exc:
+        # Expected set-up problems (missing model, bad config) get a short message, not a traceback.
+        print(f"voice: error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     cfg = Config.load(args.config)
     setup_logging(cfg)
 
@@ -59,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     from voice.asr import Transcriber
     transcriber = Transcriber(cfg)
     transcriber.load()
+    if args.project == "server":
+        from voice.server.app import run_server
+        run_server(cfg, transcriber, stop)
+        return 0
     service = build_service(args.project, cfg, transcriber)
     extensions = list(cfg.get("files.extensions"))
 
@@ -68,7 +85,9 @@ def main(argv: list[str] | None = None) -> int:
             if not targets:
                 log.error("No audio files found at %s", args.path)
                 return 1
-            for target in targets:
+            for number, target in enumerate(targets, start=1):
+                if len(targets) > 1:
+                    log.info("[%d/%d] %s", number, len(targets), target.name)
                 service.process_file(target)
         elif args.mode == "watch":
             state = ProcessedState(cfg.path("paths.state_dir") / f"{args.project}_processed.json")
@@ -84,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             from voice.live import run_live_from_config
-            run_live_from_config(cfg, service.handle_utterance, stop)
+            run_live_from_config(cfg, service.handle_utterance, stop, args.project)
     finally:
         service.close()
     return 0

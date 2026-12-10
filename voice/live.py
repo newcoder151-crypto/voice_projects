@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 from collections import deque
 from typing import Callable
@@ -12,9 +13,20 @@ import numpy as np
 from voice.audio_sources import AudioSource, build_source
 from voice.config import Config
 from voice.models import Utterance
+from voice.progress import LiveMeter, set_active_meter
 from voice.vad import StreamingVAD, build_streaming_vad
 
 log = logging.getLogger(__name__)
+
+
+def loudness_db(audio: np.ndarray, rate: int = 16000) -> float:
+    """Loudness of the louder parts of a clip in dBFS (90th percentile of 20 ms blocks)."""
+    block = max(1, rate // 50)
+    usable = len(audio) // block * block
+    if usable == 0:
+        return -120.0
+    rms = np.sqrt(np.mean(np.square(audio[:usable].reshape(-1, block)), axis=1))
+    return 20.0 * float(np.log10(max(float(np.percentile(rms, 90)), 1e-7)))
 
 
 class LiveSegmenter:
@@ -29,6 +41,7 @@ class LiveSegmenter:
         min_speech_ms: int = 250,
         max_utterance_sec: float = 20.0,
         trailing_silence_ms: int = 0,
+        min_loudness_db: float | None = None,
     ):
         self._vad = vad
         self._rate = sample_rate
@@ -38,11 +51,28 @@ class LiveSegmenter:
         # Silence the VAD waits for before it reports "end"; not counted as speech.
         self._trailing_frames = int(trailing_silence_ms / 1000 / self._frame_sec)
         self._preroll_used = 0
+        self._min_loudness_db = min_loudness_db
+        self._rate_hz = sample_rate
         self._preroll: deque[np.ndarray] = deque(maxlen=max(0, int(pre_roll_ms / 1000 / self._frame_sec)))
         self._buffer: list[np.ndarray] = []
         self._speaking = False
         self._start_time = 0.0
         self._index = 0
+
+    @property
+    def speaking(self) -> bool:
+        return self._speaking
+
+    @property
+    def vad_probability(self) -> float | None:
+        return getattr(self._vad, "probability", None)
+
+    def reset(self) -> None:
+        """Forget the phrase in progress (used after audio was skipped)."""
+        self._buffer = []
+        self._speaking = False
+        self._preroll.clear()
+        self._vad.reset()
 
     def feed(self, frame: np.ndarray) -> list[Utterance]:
         event = self._vad.process(frame)
@@ -80,7 +110,13 @@ class LiveSegmenter:
         speech_frames = len(frames) - self._preroll_used - trailing_frames
         if speech_frames < self._min_frames:
             return []
-        return [Utterance(audio=np.concatenate(frames), start=self._start_time, end=end_time)]
+        audio = np.concatenate(frames)
+        if self._min_loudness_db is not None:
+            level = loudness_db(audio, self._rate_hz)
+            if level < self._min_loudness_db:
+                log.debug("Skipped a quiet sound (%.0f dBFS, limit %.0f)", level, self._min_loudness_db)
+                return []  # too quiet to be speech: sending it to Whisper only invites invented text
+        return [Utterance(audio=audio, start=self._start_time, end=end_time)]
 
 
 def build_segmenter(cfg: Config, vad: StreamingVAD | None = None) -> LiveSegmenter:
@@ -92,6 +128,7 @@ def build_segmenter(cfg: Config, vad: StreamingVAD | None = None) -> LiveSegment
         min_speech_ms=int(cfg.get("live.min_speech_ms", 250)),
         max_utterance_sec=float(cfg.get("live.max_utterance_sec", 20)),
         trailing_silence_ms=int(cfg.get("live.vad.min_silence_ms", 500)),
+        min_loudness_db=(None if cfg.get("live.min_loudness_db", None) is None else float(cfg.get("live.min_loudness_db"))),
     )
 
 
@@ -100,35 +137,83 @@ def run_live(
     segmenter: LiveSegmenter,
     handler: Callable[[Utterance], None],
     stop: threading.Event,
+    meter: LiveMeter | None = None,
+    max_lag_seconds: float = 0.0,
+    max_pending: int = 8,
 ) -> None:
-    """Capture on this thread, run the handler (ASR etc.) on a worker so audio is never missed."""
-    pending: queue.Queue[Utterance | None] = queue.Queue()
+    """Capture on this thread, run the handler (ASR etc.) on a worker so audio is never missed.
+
+    If processing falls behind real time by more than max_lag_seconds, the old audio is skipped
+    (and a warning logged): a command heard late is worse than a command that is not heard.
+    """
+    pending: queue.Queue[Utterance | None] = queue.Queue(maxsize=max(1, max_pending))
+
+    def enqueue(utterance: Utterance) -> None:
+        try:
+            pending.put_nowait(utterance)
+        except queue.Full:
+            try:
+                pending.get_nowait()  # drop the oldest waiting phrase
+            except queue.Empty:
+                pass
+            log.warning("Speech recognition cannot keep up: the oldest waiting phrase was dropped")
+            pending.put_nowait(utterance)
 
     def worker() -> None:
         while True:
             item = pending.get()
             if item is None:
                 return
+            if meter:
+                meter.set_busy(True)
             try:
                 handler(item)
             except Exception:
                 log.exception("Failed to process a live phrase")
+            finally:
+                if meter:
+                    meter.phrase_done()
+                    meter.set_busy(False)
 
     thread = threading.Thread(target=worker, name="live-handler", daemon=True)
     thread.start()
+    backlog = getattr(source, "backlog_seconds", None)
     try:
         for frame in source.frames():
+            lag = backlog() if backlog else 0.0
+            if max_lag_seconds and lag > max_lag_seconds:
+                skipped = source.drop_backlog()
+                segmenter.reset()
+                log.warning("Audio processing was %.1f s behind real time: skipped %.1f s of audio", lag, skipped)
+                lag = 0.0
             for utterance in segmenter.feed(frame):
-                pending.put(utterance)
+                enqueue(utterance)
+            if meter:
+                meter.update(frame, segmenter.speaking, segmenter.vad_probability, lag if backlog else None)
             if stop.is_set():
                 break
         for utterance in segmenter.flush():
-            pending.put(utterance)
+            enqueue(utterance)
     finally:
         source.close()
         pending.put(None)
         thread.join()
+        if meter:
+            meter.close()
 
 
-def run_live_from_config(cfg: Config, handler: Callable[[Utterance], None], stop: threading.Event) -> None:
-    run_live(build_source(cfg), build_segmenter(cfg), handler, stop)
+def run_live_from_config(
+    cfg: Config, handler: Callable[[Utterance], None], stop: threading.Event, project: str | None = None
+) -> None:
+    meter = None
+    if cfg.get("progress.live_meter", True) and sys.stderr.isatty():
+        meter = LiveMeter()
+        set_active_meter(meter)
+    try:
+        run_live(
+            build_source(cfg, project, stop), build_segmenter(cfg), handler, stop, meter,
+            max_lag_seconds=float(cfg.get("live.max_lag_seconds", 1.5)),
+            max_pending=int(cfg.get("live.max_pending_phrases", 8)),
+        )
+    finally:
+        set_active_meter(None)

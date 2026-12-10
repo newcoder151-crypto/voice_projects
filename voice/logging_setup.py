@@ -3,7 +3,25 @@ from __future__ import annotations
 import logging
 from logging.handlers import RotatingFileHandler
 
+from voice import progress
 from voice.config import Config
+
+
+class _ConsoleHandler(logging.StreamHandler):
+    """Console output that keeps the progress bar / live meter on the last line."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = self.format(record)
+            if progress.write_through_bar(message, self.stream):
+                return  # printed above the bar, which is redrawn underneath
+            meter = progress.active_meter()
+            if meter is not None:
+                meter.clear()  # the meter redraws itself a moment later
+            self.stream.write(message + self.terminator)
+            self.flush()
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
 
 
 def setup_logging(cfg: Config) -> None:
@@ -17,7 +35,7 @@ def setup_logging(cfg: Config) -> None:
     for handler in list(root.handlers):
         root.removeHandler(handler)
 
-    console = logging.StreamHandler()
+    console = _ConsoleHandler()
     console.setFormatter(formatter)
     root.addHandler(console)
 
@@ -29,3 +47,8 @@ def setup_logging(cfg: Config) -> None:
     )
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
+
+    # Library chatter ("Processing audio...", "VAD filter removed...") would clutter the display.
+    library_level = getattr(logging, str(cfg.get("logging.library_level", "WARNING")).upper(), logging.WARNING)
+    for name in ("faster_whisper",):
+        logging.getLogger(name).setLevel(library_level)

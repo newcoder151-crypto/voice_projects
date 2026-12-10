@@ -45,16 +45,28 @@ def make_cfg(tmp_path):
 
 
 class FakeTranscriber:
-    """Stands in for faster-whisper so tests need no model or GPU."""
+    """Stands in for faster-whisper so tests need no model or GPU.
 
-    def __init__(self, text="call nine eight seven six five four three two one zero"):
+    `text` is returned for every call, or pass `script`: a list with one entry per call (a string,
+    or a list of Segment objects).
+    """
+
+    def __init__(self, text="Dial nine eight seven six five four three two one zero connect", confidence=0.9, script=None):
         self.text = text
+        self.confidence = confidence
+        self.script = list(script) if script else None
         self.calls = []
 
-    def transcribe_file(self, path, language=None, initial_prompt=None):
-        self.calls.append(("file", str(path), language))
-        return [Segment(0.0, 2.5, self.text, 0.9, "en")]
+    def _result(self, start, end):
+        item = self.script.pop(0) if self.script else self.text
+        if isinstance(item, list):
+            return item
+        return [Segment(start, end, item, self.confidence, "en")]
 
-    def transcribe_array(self, audio, offset=0.0, language=None, initial_prompt=None):
-        self.calls.append(("array", len(audio), language))
-        return [Segment(offset, offset + len(audio) / 16000, self.text, 0.9, "en")]
+    def transcribe_file(self, path, language=None, initial_prompt=None, show_progress=True, profile=None):
+        self.calls.append(("file", str(path), language, profile))
+        return self._result(0.0, 2.5)
+
+    def transcribe_array(self, audio, offset=0.0, language=None, initial_prompt=None, profile=None):
+        self.calls.append(("array", len(audio), language, profile))
+        return self._result(offset, offset + len(audio) / 16000)

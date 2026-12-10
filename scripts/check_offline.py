@@ -27,15 +27,38 @@ def main() -> int:
     args = parser.parse_args()
     cfg = Config.load(args.config)
 
-    for module in ("faster_whisper", "silero_vad", "torch", "numpy", "yaml"):
+    ok_python = sys.version_info >= (3, 10)
+    report(ok_python, "Python 3.10 or newer", sys.version.split()[0] + ("" if ok_python else "  (RHEL: install python3.12)"))
+
+    for module in ("faster_whisper", "onnxruntime", "numpy", "yaml", "av"):
         try:
             importlib.import_module(module)
             report(True, f"import {module}")
         except Exception as exc:  # noqa: BLE001
             report(False, f"import {module}", str(exc))
 
+    try:
+        from voice.asr import check_av_version
+
+        check_av_version()
+        report(True, "PyAV version is compatible")
+    except Exception as exc:  # noqa: BLE001
+        report(False, "PyAV version", str(exc))
+
+    try:  # the voice activity model that ships inside faster-whisper
+        from voice.vad import build_streaming_vad
+
+        build_streaming_vad(cfg)
+        report(True, "voice activity model loads")
+    except Exception as exc:  # noqa: BLE001
+        report(False, "voice activity model", str(exc))
+
     model_path = cfg.path("asr.model_path")
-    report(model_path.is_dir() and any(model_path.iterdir()), "ASR model folder", str(model_path))
+    model_ok = model_path.is_dir() and (model_path / "model.bin").is_file()
+    report(model_ok, "ASR model folder", str(model_path))
+    if not model_ok:
+        print("       fix: run  python scripts/download_models.py  (needs internet once), "
+              "or copy bundle/models into models/")
 
     device = str(cfg.get("asr.device"))
     try:
@@ -51,10 +74,35 @@ def main() -> int:
         report(False, "GPU detection", str(exc))
 
     source = str(cfg.get("live.source"))
-    if source == "stream":
-        ffmpeg = str(cfg.get("live.ffmpeg_path"))
-        report(shutil.which(ffmpeg) is not None, "ffmpeg available", ffmpeg)
+    if source == "rtp":
+        from voice.rtp import RtpSource
+
+        for project in ("dial", "transcribe"):
+            try:
+                server = RtpSource.from_config(cfg, project)
+                port = server.start()
+                server.close()
+                report(True, f"UDP port for {project} audio can be opened", str(port))
+            except Exception as exc:  # noqa: BLE001
+                report(False, f"UDP port for {project} audio", str(exc))
+        try:  # optional codecs that are decoded by the FFmpeg libraries inside PyAV
+            from voice.rtp import PyavDecoder
+
+            for codec, rate in (("opus", 48000), ("g722", 16000)):
+                try:
+                    PyavDecoder(codec, rate, 1)
+                    report(True, f"{codec} decoder available (PyAV)")
+                except ValueError as exc:
+                    report(True, f"{codec} not decodable here, packets of that type will be ignored", str(exc)[:80])
+        except Exception as exc:  # noqa: BLE001
+            report(False, "PyAV codec check", str(exc))
+    elif source == "stream":
         report(bool(cfg.get("live.stream_url")), "live.stream_url is set")
+        if str(cfg.get("live.stream_backend", "pyav")) == "ffmpeg":
+            ffmpeg = str(cfg.get("live.ffmpeg_path"))
+            report(shutil.which(ffmpeg) is not None, "ffmpeg program available", ffmpeg)
+        else:
+            report(True, "stream backend is pyav", "no ffmpeg program needed")
     else:
         try:
             import sounddevice as sd
@@ -63,6 +111,23 @@ def main() -> int:
             report(bool(inputs), "microphone input device", f"{len(inputs)} found")
         except Exception as exc:  # noqa: BLE001
             report(False, "microphone input device", str(exc))
+
+    # OC interface (./start.sh server)
+    try:
+        from voice.protocol import Protocol
+
+        Protocol.from_config(cfg)
+        report(True, "protocol: section is valid (OC interface)")
+    except Exception as exc:  # noqa: BLE001
+        report(False, "protocol: section (OC interface)", str(exc))
+    from voice.rtp import open_udp_listener
+
+    for label, key in (("control", "server.control"), ("voice", "server.voice")):
+        try:
+            open_udp_listener(str(cfg.get(f"{key}.host")), int(cfg.get(f"{key}.port"))).close()
+            report(True, f"UDP port of the OC {label} server can be opened", str(cfg.get(f"{key}.port")))
+        except Exception as exc:  # noqa: BLE001
+            report(False, f"UDP port of the OC {label} server", str(exc))
 
     print("\nAll checks passed." if not failures else f"\n{failures} check(s) failed.")
     return 1 if failures else 0

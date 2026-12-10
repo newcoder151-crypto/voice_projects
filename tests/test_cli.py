@@ -27,3 +27,19 @@ def test_config_paths_and_missing_keys(make_cfg):
 def test_config_load_missing_file(tmp_path):
     with pytest.raises(ConfigError):
         Config.load(tmp_path / "missing.yaml")
+
+
+def test_missing_model_gives_clean_message(tmp_path, capsys):
+    import yaml
+    from voice.cli import main
+
+    root = tmp_path / "proj"
+    (root / "config").mkdir(parents=True)
+    from pathlib import Path
+    data = yaml.safe_load((Path(__file__).resolve().parent.parent / "config" / "settings.yaml").read_text())
+    cfg_file = root / "config" / "settings.yaml"
+    cfg_file.write_text(yaml.safe_dump(data))
+    assert main(["--config", str(cfg_file), "dial", "live"]) == 1
+    err = capsys.readouterr().err
+    assert "ASR model folder not found" in err and "download_models.py" in err
+    assert "Traceback" not in err
