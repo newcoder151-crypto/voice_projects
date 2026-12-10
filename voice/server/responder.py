@@ -37,6 +37,7 @@ class ResponseSender:
             raise ValueError("server.response.destination must be payload_ip or request_source")
         self._oc_port = int(cfg.get("server.response.oc_port"))
         self._id_from_request = bool(cfg.get("server.response.destination_id_from_request", True))
+        self.disconnect_enabled = bool(cfg.get("server.response.send_disconnect", True))
         self._sockets: dict[int, socket.socket] = {}
         self._lock = threading.Lock()
 
@@ -57,6 +58,7 @@ class ResponseSender:
     # ---- sending
     def send(self, ctx: OcContext, command: int, response_code: int, number: str = "") -> bytes:
         datagram = self.build(ctx, command, response_code, number)
+        self._verify(datagram, ctx, command, response_code, number)
         host, port = self.destination(ctx)
         family, socktype, proto, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)[0]
         with self._lock:
@@ -64,8 +66,22 @@ class ResponseSender:
             if sock is None:
                 sock = self._sockets[family] = socket.socket(family, socktype, proto)
             sock.sendto(datagram, address)
-        log.info("Sent response to OC %s:%s: command %d, code %d, number %r", host, port, command, response_code, number)
+        what = f"DIAL NUMBER {number}" if number else "response without a number"
+        log.info("[OC %s] SENT %s -> %s:%s", ctx.oc_ip, what, host, port)
+        log.info("[OC %s]      command=%02d  response_code=%02d  dial_number_length=%02d (1 byte)  bytes=%s",
+                 ctx.oc_ip, command, response_code, len(number), datagram.hex(" "))
         return datagram
+
+    def _verify(self, datagram: bytes, ctx: OcContext, command: int, response_code: int, number: str) -> None:
+        """Decode the datagram again and compare it with what was meant to be sent."""
+        parsed = self._protocol.parse(datagram)
+        sent = parsed.payload
+        expected = {"command": command, "response_code": response_code, "dial_number": number,
+                    "dial_number_length": len(number), "oc_ip": ctx.oc_ip}
+        wrong = {k: (v, sent.get(k)) for k, v in expected.items() if sent.get(k) != v}
+        if wrong or parsed.header[self._protocol.length_field] != len(datagram):
+            log.error("[OC %s] The response does not match what was meant to be sent: %s", ctx.oc_ip, wrong)
+            raise ValueError(f"response check failed: {wrong}")
 
     def _command(self, kind: str, fallback: str) -> int:
         return self.commands.get(kind, self.commands[fallback])
@@ -74,11 +90,19 @@ class ResponseSender:
         return self.codes.get(kind, self.codes[fallback])
 
     def send_dial(self, ctx: OcContext, number: str) -> bytes:
-        """A number was dialled: command ok, response code ok, and the number."""
+        """A number was dialled: command ok, response code ok, and the number.
+
+        Never sends an empty or non-numeric number: to the OC that would look like a garbage response."""
+        if not number or not number.isascii() or not number.isdigit():
+            log.warning("Not sending a dial response to OC %s: %r is not a number", ctx.oc_ip, number)
+            return b""
         return self.send(ctx, self._command("dial", "ok"), self._code("dial", "ok"), number)
 
     def send_disconnect(self, ctx: OcContext) -> bytes:
         """"Disconnect" was spoken: ok / ok and no number (give it its own values in protocol.commands / response_codes)."""
+        if not self.disconnect_enabled:
+            log.info("Disconnect heard from OC %s: no response sent (server.response.send_disconnect is false)", ctx.oc_ip)
+            return b""
         return self.send(ctx, self._command("disconnect", "ok"), self._code("disconnect", "ok"), "")
 
     def send_ack(self, ctx: OcContext) -> bytes:

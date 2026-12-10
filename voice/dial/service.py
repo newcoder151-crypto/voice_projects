@@ -88,7 +88,7 @@ class DialService:
     PROFILE = "dial"  # selects asr.filters.dial
 
     def __init__(self, cfg: Config, transcriber, session: DialSession | None = None,
-                 sender: UdpSender | None = None, output=None):
+                 sender: UdpSender | None = None, output=None, tag: str = ""):
         self._transcriber = transcriber
         self._session = session or build_session(cfg)
         self._output = output or UdpMessageOutput(cfg, sender)
@@ -96,16 +96,19 @@ class DialService:
         self._prompt = cfg.get("dial.initial_prompt", None)
         self._lock = threading.RLock()
         self._timer: threading.Timer | None = None
+        self._tag = f"{tag} " if tag else ""
+        self._show_heard = bool(tag)       # the OC server shows every phrase heard; dial live keeps it for DEBUG
+        self.phrases_heard = 0
 
     # ---- turning protocol actions into output messages
     def _execute(self, actions: list[DialAction]) -> list[str]:
         sent = []
         for action in actions:
             if action.kind == "dial":
-                log.info("Dial %s (%s)", action.number, action.reason)
+                log.info("%sDIAL NUMBER %s  (%s)", self._tag, action.number, action.reason)
                 message = self._output.dial(action.number, action.reason)
             else:
-                log.info("Disconnect (%s)", action.reason)
+                log.info("%sDISCONNECT  (%s)", self._tag, action.reason)
                 message = self._output.disconnect(action.reason)
             if message is not None:
                 sent.append(message)
@@ -156,7 +159,9 @@ class DialService:
             initial_prompt=self._prompt, profile=self.PROFILE,
         )
         for seg in segments:
-            log.debug("Heard: %s (confidence %.2f)", seg.text, seg.confidence or 0.0)
+            self.phrases_heard += 1
+            log.log(logging.INFO if self._show_heard else logging.DEBUG,
+                    '%sHeard: "%s"  (confidence %.2f)', self._tag, seg.text.strip(), seg.confidence or 0.0)
         return self.handle_segments(segments)
 
     def cancel_pending(self) -> None:

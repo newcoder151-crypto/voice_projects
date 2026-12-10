@@ -33,7 +33,16 @@ Whisper invents sentences from silence and line noise ("Thanks for watching!", "
 4. **Only the protocol counts**: other talk is ignored. A phrase with `dial` or `disconnect` is ignored if Whisper's confidence is below `dial.min_confidence` (0.5), and a number spoken faster than people can speak (`dial.max_digits_per_second`, 6) is treated as noise.
 5. Numbers need `min_digits` to `max_digits` digits and can be forced to a pattern (`dial.number_pattern`, for example `^[0-9]{10}$`).
 
-To see what was heard and why something was ignored, set `logging.level: DEBUG`.
+To see why something was ignored, set `logging.level: DEBUG`. `./start.sh server` always shows what was heard, the dialled number and the bytes sent, tagged `[OC <ip>]`:
+
+```
+[OC 172.210.120.248] START request  (command 01)
+[OC 172.210.120.248] Heard: "Dial 12345 connect"  (confidence 0.93)
+[OC 172.210.120.248] DIAL NUMBER 12345  (connect spoken)
+[OC 172.210.120.248] SENT DIAL NUMBER 12345 -> 172.210.120.248:51435
+[OC 172.210.120.248]      command=01  response_code=01  dial_number_length=05 (1 byte)  bytes=e2 dd 00 11 79 ...
+[OC 172.210.120.248] STOP request  (command 02)
+```
 
 ## OC interface: `./start.sh server`
 
@@ -72,16 +81,18 @@ Example, OC 10.0.0.5 asks to start (`dd e2 00 0a 78 0a 00 00 05 01`), and later 
 
 | When | Command | Response Code | Number |
 |---|---|---|---|
-| a start or stop request worked (`ack_requests: true`) | 1 (ok) | 1 (ok) | none |
+| a start or stop request worked (only if you set `ack_requests: true`; **off by default**) | 1 (ok) | 1 (ok) | none |
 | someone says `Dial 8783987359 Connect` (Connect optional) | 1 (ok) | 1 (ok) | the number |
 | someone says `Disconnect` | 1 (ok) | 1 (ok) | none |
 | unknown Command, voice server full, nothing to stop | 2 (not ok) | 2 (not ok) | none |
+
+**Normal call flow (shipped settings):** the OC sends one start request (repeats within `server.control.duplicate_request_seconds` are treated as retries and change nothing), the AI module answers nothing, the OC then sends the voice (RTP), and the AI module sends exactly one response per dialled number. The session stays open until the OC sends a stop request (`server.voice.session_timeout_seconds: 0`), because the OC asks only once and its voice may start much later. A response is never sent for an empty number. A spoken Disconnect is answered with ok / ok and no number unless `server.response.send_disconnect: false`.
 
 A spoken Disconnect and a stop acknowledgement look the same (ok / ok / no number). If the OC must tell them apart, give a disconnect its own values: add `disconnect:` under `protocol.commands` and/or `protocol.response_codes` (the commented lines in the config), no code change needed.
 
 ### Where everything is set (`config/settings.yaml`, sections `protocol:` and `server:`)
 
-Header and payload are parsed in two separate steps (`Protocol.parse_header`, then `Protocol.parse_payload`, which picks the layout from the message id), so either can change on its own. Without touching code you can change: field order, sizes and byte order (`protocol.header.fields`, `protocol.messages.*.fields`, `byte_order`); the message ids (`protocol.messages.dial_request.id` / `dial_response.id`); the CSCI ids (`protocol.ids`); the ok / not ok values (`protocol.commands`, `protocol.response_codes`); what Message Length counts (`length_counts`) and what happens on a wrong length (`on_length_mismatch`); the dial number encoding (`ascii` or `bcd`, counted in digits or bytes); where responses go (`server.response.destination`: the OC IP from the payload with `oc_port`, or the address the request came from); whether the response Destination ID is the request's Source ID (`destination_id_from_request`) or `protocol.ids.oc`; whether good requests are acknowledged (`ack_requests`). Fields are plain entries such as `{name: oc_ip, type: ip4}` or `{name: dial_number, type: digits, length_field: dial_number_length}`; the types are `uint`, `ip4`, `digits`, `bytes`, `text`. Keep the field names `oc_ip`, `command`, `response_code` and `dial_number` in the payloads and `source_id` / `destination_id` / `message_length` / `message_id` in the header (or set the role names under `protocol.header`).
+Header and payload are parsed in two separate steps (`Protocol.parse_header`, then `Protocol.parse_payload`, which picks the layout from the message id), so either can change on its own. Without touching code you can change: field order, sizes and byte order (`protocol.header.fields`, `protocol.messages.*.fields`, `byte_order`); the message ids (`protocol.messages.dial_request.id` / `dial_response.id`); the CSCI ids (`protocol.ids`); the ok / not ok values (`protocol.commands`, `protocol.response_codes`); what Message Length counts (`length_counts`) and what happens on a wrong length (`on_length_mismatch`); the dial number encoding (`uint8` = one byte per digit holding its value 0-9, the default; `ascii` = the digit's character code; or `bcd`; counted in digits or bytes); where responses go (`server.response.destination`: the OC IP from the payload with `oc_port`, or the address the request came from); whether the response Destination ID is the request's Source ID (`destination_id_from_request`) or `protocol.ids.oc`; whether good requests are acknowledged (`ack_requests`). Fields are plain entries such as `{name: oc_ip, type: ip4}` or `{name: dial_number, type: digits, length_field: dial_number_length}`; the types are `uint`, `ip4`, `digits`, `bytes`, `text`. Keep the field names `oc_ip`, `command`, `response_code` and `dial_number` in the payloads and `source_id` / `destination_id` / `message_length` / `message_id` in the header (or set the role names under `protocol.header`).
 
 Values still marked CONFIRM in the config are assumptions: the sizes of Source ID, Destination ID, Message ID and Dial Number Length (1 byte each, because the values fit), and the two UDP ports and the OC's response port. Open `server.control.port` and `server.voice.port` in the firewall.
 

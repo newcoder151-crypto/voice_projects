@@ -109,7 +109,10 @@ class ControlServer:
         ctx = OcContext(oc_ip=message.payload["oc_ip"], request_addr=tuple(address[:2]), request_header=header)
         command = message.payload["command"]
         action = self._actions.get(command)
-        log.info("Request from OC %s: command %d (%s)", ctx.oc_ip, command, action or "unknown")
+        if action in ("start", "stop"):
+            log.info("[OC %s] %s request  (command %02d)", ctx.oc_ip, action.upper(), command)
+        else:
+            log.warning("[OC %s] Unknown command %02d: expected 01 (start) or 02 (stop); answered not ok", ctx.oc_ip, command)
         if action == "start":
             self._start(ctx, command)
         elif action == "stop":
@@ -122,7 +125,7 @@ class ControlServer:
             voice = self.ensure_voice_server()
             voice.register(ctx)
         except ServerBusy as exc:
-            log.warning("Request from OC %s refused: %s", ctx.oc_ip, exc)
+            log.warning("[OC %s] START refused: %s", ctx.oc_ip, exc)
             self._responder.send_failure(ctx)
             return
         except (ValueError, OSError) as exc:
@@ -131,11 +134,14 @@ class ControlServer:
             return
         if self._ack_requests:
             self._responder.send_ack(ctx)
+        else:
+            log.debug("[OC %s] no answer to the request (a response is sent when a number is dialled)", ctx.oc_ip)
 
     def _stop_session(self, ctx: OcContext, command: int) -> None:
         voice = self._voice
         stopped = voice.unregister(ctx.oc_ip) if voice is not None else False
         if not stopped:
+            log.warning("[OC %s] STOP request but no session was running; answered not ok", ctx.oc_ip)
             self._responder.send_failure(ctx)          # there was nothing to stop
         elif self._ack_requests:
             self._responder.send_ack(ctx)

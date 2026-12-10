@@ -134,8 +134,8 @@ def test_a_request_opens_the_voice_server_and_a_spoken_number_is_answered_in_irs
 
     message, data = get(oc, protocol)
     ip = ipaddress.IPv4Address(net.oc_a).packed
-    assert data == bytes([226, 221, 0, 22, 121]) + ip + bytes([1, 1, 10]) + b"8783987359"
-    #                src  dst  length id    OC IP     command ok, code ok, number length, number
+    assert data == bytes([226, 221, 0, 22, 121]) + ip + bytes([1, 1, 10]) + bytes([8, 7, 8, 3, 9, 8, 7, 3, 5, 9])
+    #                src  dst  length id    OC IP     command ok, code ok, number length, one byte per digit (value 0-9)
     #                (226 = AI module, 221 = the Source ID the OC sent, 22 = whole message, 121 = response id)
     assert message.name == "dial_response" and message.payload["dial_number"] == "8783987359"
     assert message.header["message_length"] == len(data)
@@ -376,3 +376,221 @@ def test_a_broken_protocol_section_stops_the_server_at_start(make_cfg):
     cfg._data["protocol"]["header"]["fields"] = cfg._data["protocol"]["header"]["fields"][:2]    # no length / id fields
     with pytest.raises(ValueError, match="header has no field"):
         ServerApp(cfg, FakeTranscriber())
+
+
+# ------------------------------------------------------------------ the real workflow, with the SHIPPED config
+# The `server` fixture above switches ack_requests off, which once hid the fact that the shipped config had it on.
+# These tests change only the network ports/addresses and leave every protocol setting as shipped.
+@pytest.fixture
+def shipped_server(make_cfg, net):
+    apps = []
+
+    def start(transcriber, **overrides):
+        cfg = make_cfg({
+            "server.control.host": net.host, "server.control.port": 0,
+            "server.voice.host": net.host, "server.voice.port": 0,
+            "server.response.oc_port": net.oc_port,
+            **overrides,
+        })
+        app = ServerApp(cfg, transcriber, vad_factory=lambda: ThresholdVAD())
+        app.start()
+        apps.append(app)
+        return app, app.protocol
+
+    yield start
+    for app in apps:
+        app.close()
+
+
+def test_shipped_config_start_requests_get_no_answer_then_the_voice_gets_exactly_one_number_answer(net, shipped_server):
+    """OC: one start request (it may repeat), then RTP with the number, then ONE response carrying the number."""
+    app, protocol = shipped_server(FakeTranscriber(PHRASE))
+    oc = net.oc_socket(net.oc_a)
+    for _ in range(5):                                           # what the OC did in the field: a burst of requests
+        ask(net, app, protocol, oc, net.oc_a)
+        time.sleep(0.05)
+    assert voice_ready(app)
+    assert silence(oc, 0.8), "a start request must not be answered with an empty response"
+    assert app.control.voice_server.session_count() == 1
+
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    message, data = get(oc, protocol)
+    assert message.payload["dial_number"] == "8783987359" and message.payload["command"] == 1
+    assert data[-13:] == bytes([1, 1, 10]) + bytes([8, 7, 8, 3, 9, 8, 7, 3, 5, 9])
+    assert silence(oc, 0.6), "exactly one response per dialled number"
+
+
+def test_shipped_config_a_repeated_start_request_does_not_forget_a_half_heard_number(net, shipped_server):
+    app, protocol = shipped_server(FakeTranscriber(script=["Dial 87839", "87359 connect"]))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    caller = RtpSender(oc, net.host, app.control.voice_server.port)
+    caller.speak(2.0)                                            # first half of the number
+    assert silence(oc, 0.4)
+    ask(net, app, protocol, oc, net.oc_a)                        # the OC repeats its request in the middle of the call
+    time.sleep(0.2)
+    caller.speak(2.0)                                            # the rest
+    assert get(oc, protocol)[0].payload["dial_number"] == "8783987359"
+
+
+def test_shipped_config_the_voice_may_start_long_after_the_one_request(net, shipped_server):
+    """The OC asks once; with no audio for a while the session must still be there (no idle timeout by default)."""
+    app, protocol = shipped_server(FakeTranscriber(PHRASE))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    time.sleep(2.5)                                              # the receiver sweeps once a second
+    assert app.control.voice_server.session_count() == 1
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    assert get(oc, protocol)[0].payload["dial_number"] == "8783987359"
+
+
+def test_a_request_that_is_not_a_retry_still_forgets_a_half_heard_number(net, shipped_server):
+    app, protocol = shipped_server(FakeTranscriber(script=["Dial 87839", "87359 connect"]),
+                                   **{"server.control.duplicate_request_seconds": 0})
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    caller = RtpSender(oc, net.host, app.control.voice_server.port)
+    caller.speak(2.0)
+    ask(net, app, protocol, oc, net.oc_a)                        # a genuinely new request: a new call starts
+    time.sleep(0.2)
+    caller.speak(2.0)
+    assert silence(oc, 0.8)                                      # "87359" alone is not a number to dial
+
+
+def test_disconnect_answer_can_be_switched_off(net, shipped_server):
+    app, protocol = shipped_server(FakeTranscriber(script=[PHRASE, "Disconnect"]),
+                                   **{"server.response.send_disconnect": False})
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    caller = RtpSender(oc, net.host, app.control.voice_server.port)
+    caller.speak()
+    assert get(oc, protocol)[0].payload["dial_number"] == "8783987359"
+    caller.speak()
+    assert silence(oc, 0.8)
+
+
+def test_the_responder_never_sends_an_empty_or_non_numeric_dial_response(make_cfg, net):
+    from voice.protocol import Protocol
+    from voice.server.responder import OcContext, ResponseSender
+    cfg = make_cfg({"server.response.oc_port": net.oc_port})
+    responder = ResponseSender(cfg, Protocol.from_config(cfg))
+    ctx = OcContext(oc_ip=net.oc_a, request_addr=(net.oc_a, 1234), request_header={"source_id": 221})
+    receiver = net.oc_socket(net.oc_a)
+    for bad in ("", "12ab", "+9187", "٣٤٥"):
+        assert responder.send_dial(ctx, bad) == b""
+    assert silence(receiver, 0.4)
+    responder.close()
+
+
+def test_the_shipped_settings_do_not_answer_requests_and_have_no_idle_timeout(make_cfg):
+    cfg = make_cfg()
+    assert cfg.get("server.response.ack_requests") is False
+    assert cfg.get("server.voice.session_timeout_seconds") == 0
+
+
+# ------------------------------------------------------------------ what the terminal shows, and the checks on what is sent
+def test_the_terminal_shows_the_spoken_number_the_opcodes_and_the_sent_bytes(net, shipped_server, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    app, protocol = shipped_server(FakeTranscriber("Dial 12345 connect"))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a, command=1)
+    assert voice_ready(app)
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    message, data = get(oc, protocol)
+    ask(net, app, protocol, oc, net.oc_a, command=2)
+    assert wait_for(lambda: app.control.voice_server.session_count() == 0)
+    time.sleep(0.2)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"[OC {net.oc_a}] START request  (command 01)" in text
+    assert f"[OC {net.oc_a}] STOP request  (command 02)" in text
+    assert 'Heard: "Dial 12345 connect"' in text
+    assert "DIAL NUMBER 12345" in text
+    assert "dial_number_length=05 (1 byte)" in text and data.hex(" ") in text
+    assert "1 audio packets" not in text and "1 number(s) sent" in text
+
+
+def test_dial_number_length_is_one_byte_in_front_of_the_number(net, shipped_server):
+    app, protocol = shipped_server(FakeTranscriber("Dial 12345 connect"))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    _, data = get(oc, protocol)
+    assert data[-6:] == bytes([5, 1, 2, 3, 4, 5])                  # one length byte, then one byte per digit (value, not ASCII)
+    assert data[2:4] == len(data).to_bytes(2, "big")               # Message Length = whole message
+
+
+def test_an_unknown_command_is_logged_with_the_expected_opcodes(net, shipped_server, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    app, protocol = shipped_server(FakeTranscriber(PHRASE))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a, command=5)
+    get(oc, protocol)
+    assert "Unknown command 05: expected 01 (start) or 02 (stop)" in "\n".join(r.getMessage() for r in caplog.records)
+
+
+def test_a_session_that_never_received_audio_says_so_when_it_ends(net, shipped_server, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    app, protocol = shipped_server(FakeTranscriber(PHRASE))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a, command=1)
+    assert voice_ready(app)
+    ask(net, app, protocol, oc, net.oc_a, command=2)
+    assert wait_for(lambda: app.control.voice_server.session_count() == 0)
+    time.sleep(0.2)
+    assert "NO audio packets were received" in "\n".join(r.getMessage() for r in caplog.records)
+
+
+def test_a_session_with_no_audio_is_warned_about_with_the_command_to_find_out_why(net, shipped_server, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    app, protocol = shipped_server(FakeTranscriber(PHRASE), **{"server.voice.no_audio_warning_seconds": 1})
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    assert wait_for(lambda: any("NO audio has reached UDP port" in r.getMessage() for r in caplog.records), 5)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"tcpdump -ni any 'udp and src host {net.oc_a}'" in text
+    assert sum("NO audio has reached" in r.getMessage() for r in caplog.records) == 1     # once, not every second
+
+
+def test_a_port_already_used_by_another_program_is_an_error_not_a_silent_share(test_host):
+    from voice.rtp import open_udp_listener
+    first = open_udp_listener(test_host, 0)
+    try:
+        with pytest.raises(ValueError, match="Cannot listen on UDP"):
+            open_udp_listener(test_host, first.getsockname()[1])
+    finally:
+        first.close()
+
+
+def test_each_digit_is_sent_as_one_byte_holding_its_value_not_its_ascii_code(net, shipped_server):
+    app, protocol = shipped_server(FakeTranscriber("Dial 1234567 connect"))
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    message, data = get(oc, protocol)
+    assert data[-8:] == bytes([7, 1, 2, 3, 4, 5, 6, 7])            # 1 is 01 (not 31), 7 is 07 (not 37)
+    assert message.payload["dial_number"] == "1234567" and len(data) == 19
+    assert data[2:4] == (19).to_bytes(2, "big")
+
+
+def test_the_digit_encoding_can_be_switched_back_to_ascii_in_the_config(net, shipped_server):
+    fields = [{"name": "oc_ip", "type": "ip4"}, {"name": "command", "type": "uint", "size": 1},
+              {"name": "response_code", "type": "uint", "size": 1}, {"name": "dial_number_length", "type": "uint", "size": 1},
+              {"name": "dial_number", "type": "digits", "length_field": "dial_number_length", "encoding": "ascii", "length_unit": "digits"}]
+    app, protocol = shipped_server(FakeTranscriber("Dial 12 345 connect"), **{"protocol.messages.dial_response.fields": fields})
+    oc = net.oc_socket(net.oc_a)
+    ask(net, app, protocol, oc, net.oc_a)
+    assert voice_ready(app)
+    RtpSender(oc, net.host, app.control.voice_server.port).speak()
+    _, data = get(oc, protocol)
+    assert data[-6:] == bytes([5]) + b"12345"

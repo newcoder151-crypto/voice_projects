@@ -61,7 +61,7 @@ def test_the_shipped_config_has_the_irs_values(make_cfg):
     #                        src  dst  length  id=120   OC self IP            command 1 = start
     response = p.build("dial_response", {"oc_ip": "10.0.0.5", "command": 1, "response_code": 1, "dial_number": "8783987359"},
                        {"source_id": 226, "destination_id": 221})
-    assert response == bytes([226, 221, 0, 22, 121]) + bytes([10, 0, 0, 5]) + bytes([1, 1, 10]) + b"8783987359"
+    assert response == bytes([226, 221, 0, 22, 121]) + bytes([10, 0, 0, 5]) + bytes([1, 1, 10]) + bytes([8, 7, 8, 3, 9, 8, 7, 3, 5, 9])
     #                  src  dst  length  id=121   OC IP             ok  ok  digits  number
     assert int.from_bytes(response[2:4], "big") == len(response)                 # Message Length = the entire message
     parsed = p.parse(request)
@@ -141,7 +141,7 @@ def test_bytes_after_the_stated_end_are_ignored():
 
 
 # ------------------------------------------------------------------ dial numbers
-@pytest.mark.parametrize("encoding", ["ascii", "bcd"])
+@pytest.mark.parametrize("encoding", ["ascii", "bcd", "uint8"])
 @pytest.mark.parametrize("number", ["8783987359", "112", "9", "0123456789012", ""])
 def test_numbers_round_trip(encoding, number):
     field = {"name": "dial_number", "type": "digits", "length_field": "dial_number_length", "length_unit": "digits", "encoding": encoding}
@@ -231,3 +231,13 @@ def test_an_incomplete_protocol_section_gives_a_clear_error(make_cfg):
     cfg._data["protocol"].pop("messages")
     with pytest.raises(ProtocolError, match="protocol: section"):
         Protocol.from_config(cfg)
+
+
+def test_uint8_digits_are_one_byte_each_with_the_digit_value_and_zero_is_kept():
+    field = {"name": "dial_number", "type": "digits", "length_field": "n", "length_unit": "digits", "encoding": "uint8"}
+    codec = Codec.from_config([{"name": "n", "type": "uint", "size": 1}, field])
+    data = codec.encode({"dial_number": "1090"})
+    assert data == bytes([4, 1, 0, 9, 0])
+    assert codec.decode(data)[0] == {"n": 4, "dial_number": "1090"}
+    with pytest.raises(ProtocolError, match="0-9"):
+        codec.decode(bytes([2, 0x31, 0x32]))                        # ASCII bytes are not valid digit values

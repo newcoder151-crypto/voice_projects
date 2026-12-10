@@ -28,7 +28,8 @@ def setup_logging(cfg: Config) -> None:
     level = getattr(logging, str(cfg.get("logging.level", "INFO")).upper(), logging.INFO)
     log_dir = cfg.path("paths.log_dir")
     log_dir.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    console_formatter = logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
 
     root = logging.getLogger()
     root.setLevel(level)
@@ -36,7 +37,7 @@ def setup_logging(cfg: Config) -> None:
         root.removeHandler(handler)
 
     console = _ConsoleHandler()
-    console.setFormatter(formatter)
+    console.setFormatter(console_formatter)
     root.addHandler(console)
 
     file_handler = RotatingFileHandler(

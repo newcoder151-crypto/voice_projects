@@ -207,14 +207,14 @@ protocol:
         - { name: oc_ip, type: ip4 } # OC IP Address, 4 bytes: copied from the request
         - { name: command, type: uint, size: 1 } # Command, 1 byte: ok = 1, not ok = 2
         - { name: response_code, type: uint, size: 1 } # Response Code, 1 byte: ok = 1, not ok = 2
-        - { name: dial_number_length, type: uint, size: 1 } # Dial Number Length (number of digits); CONFIRM size: 1 byte; filled in automatically
+        - { name: dial_number_length, type: uint, size: 1 } # Dial Number Length (number of digits): 1 byte; filled in automatically
         - {
             name: dial_number,
             type: digits,
             length_field: dial_number_length,
-            encoding: ascii,
+            encoding: uint8,
             length_unit: digits,
-          } # Dial Number; ascii or bcd
+          } # Dial Number: one byte per digit holding its value (1 -> 01, 7 -> 07); other encodings: ascii (1 -> 31) or bcd
   commands: # values of the Command field in a response
     ok: 1
     not_ok: 2
@@ -237,11 +237,13 @@ server:
     request_actions: # what the Command in a request makes the AI module do: start | stop
       1: start # begin listening to this OC's voice
       2: stop # stop listening to this OC's voice
+    duplicate_request_seconds: 5 # a start request repeated within this time of the previous one is a retry: it changes nothing (a half-heard number is kept)
   voice: # the second server (multi-threaded): receives the voice, transcribes, dials
     host: 0.0.0.0
-    port: 5004 # UDP port the voice (RTP) is sent to; codecs are live.rtp.codecs
+    port: 16500 # UDP port the voice (RTP) is sent to; codecs are live.rtp.codecs
     max_sessions: 8 # OCs served at the same time (one session each)
-    session_timeout_seconds: 300 # a session with no audio for this long is closed
+    session_timeout_seconds: 0 # a session with no audio for this long is closed; 0 = never (the OC asks once, so its voice may start much later). A stop request still ends it
+    no_audio_warning_seconds: 3 # warn once if a session has received no audio this long after its start request (0 = off)
     close_when_idle_seconds: 0 # close this server after no sessions for this long (0 = keep it open); it reopens on the next request
     audio_matching: sender_ip # sender_ip = audio from the OC's IP (or the IP its request came from); latest_session = any audio belongs to the newest session
   response: # AI_MODULE_OC_DIAL_RESPONSE
@@ -249,7 +251,10 @@ server:
     oc_port: 51435 # CONFIRM: UDP port on the OC that receives responses
     destination_id_from_request: true # Destination ID = the Source ID the OC sent (221), so it is echoed back; false = protocol.ids.oc
     ack_unknown_command: true # a request with an unknown Command is answered with not ok / not ok
-    ack_requests: true # a start or stop that worked is answered with ok / ok and no number; false = no answer
+    # The OC sends ONE start request, then the voice, and expects ONE response: the dialled number. An empty ok / ok
+    # answer to the request itself reaches the OC as a response with no number, so it is off. Do not turn it on unless the IRS says so.
+    ack_requests: false # a start or stop that worked is answered with ok / ok and no number; false = no answer
+    send_disconnect: true # a spoken Disconnect is answered with a response that has no number; false = no answer
 
 rtp_test_sender: # defaults for scripts/send_rtp.py (a test tool that plays an audio file as RTP)
   host: 127.0.0.1 # machine running the project

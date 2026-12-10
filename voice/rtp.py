@@ -517,7 +517,8 @@ def open_udp_listener(host: str, port: int, receive_buffer_bytes: int = 1_048_57
     """Bind a UDP socket. Raises ValueError with a readable message if the port cannot be used."""
     family, socktype, proto, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM, flags=socket.AI_PASSIVE)[0]
     sock = socket.socket(family, socktype, proto)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # No SO_REUSEADDR: UDP has no TIME_WAIT, and with it a second program (an old copy of this server, another
+    # RTP tool) could bind the same port without any error and silently take the packets.
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer_bytes)
         sock.bind(address)

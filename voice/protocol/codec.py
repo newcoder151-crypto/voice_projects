@@ -4,7 +4,8 @@ Field types
   uint    unsigned integer, `size` bytes (byte order from the codec, or `byte_order` on the field)
   ip4     IPv4 address, 4 bytes, as the text "a.b.c.d"
   digits  a number as text, `encoding: ascii` (one byte per digit) or `bcd` (two digits per byte,
-          padded with 0xF). Variable length: `length_field` names an earlier field holding the length
+          padded with 0xF) or `uint8` (one byte per digit holding its value 0-9: "123" -> 01 02 03).
+          Variable length: `length_field` names an earlier field holding the length
           (`length_unit: digits` or `bytes`); without `length_field` and `size` it takes the rest.
   bytes   raw bytes (fixed `size`, `length_field`, or the rest)
   text    UTF-8 text (same sizing as bytes)
@@ -60,8 +61,8 @@ class Field:
         if self.type == "ip4" and self.size not in (None, 4):
             raise ProtocolError(f"Field '{self.name}': an ip4 is always 4 bytes")
         if self.type == "digits":
-            if self.encoding not in ("ascii", "bcd"):
-                raise ProtocolError(f"Field '{self.name}': encoding must be ascii or bcd")
+            if self.encoding not in ("ascii", "bcd", "uint8"):
+                raise ProtocolError(f"Field '{self.name}': encoding must be ascii, bcd or uint8")
             if self.length_unit not in ("digits", "bytes"):
                 raise ProtocolError(f"Field '{self.name}': length_unit must be digits or bytes")
 
@@ -146,7 +147,7 @@ class Codec:
             text = str(value)
             if field.length_unit == "digits":
                 return len(text)
-            return len(text) if field.encoding == "ascii" else (len(text) + 1) // 2
+            return (len(text) + 1) // 2 if field.encoding == "bcd" else len(text)
         return len(value.encode("utf-8")) if isinstance(value, str) else len(bytes(value))
 
     def _encode_field(self, field: Field, value: Any) -> bytes:
@@ -180,6 +181,8 @@ class Codec:
             raise ProtocolError(f"Field '{field.name}': '{text}' is not a number")
         if field.encoding == "ascii":
             return text.encode("ascii")
+        if field.encoding == "uint8":
+            return bytes(int(c) for c in text)          # each digit is one byte holding its value (7 -> 0x07)
         nibbles = [int(c) for c in text] + ([0xF] if len(text) % 2 else [])
         return bytes((nibbles[i] << 4) | nibbles[i + 1] for i in range(0, len(nibbles), 2))
 
@@ -218,6 +221,10 @@ class Codec:
             return bytes(chunk)
         if field.type == "text":
             return chunk.decode("utf-8", errors="replace").rstrip("\x00")
+        if field.encoding == "uint8":
+            if any(b > 9 for b in chunk):
+                raise ProtocolError(f"Field '{field.name}': a digit byte must be 0-9, got {chunk.hex(' ')}")
+            return "".join(str(b) for b in chunk)        # a 0x00 byte is the digit 0, so nothing is stripped
         if field.encoding == "ascii":
             text = chunk.decode("ascii", errors="replace").rstrip("\x00")
         else:

@@ -88,12 +88,13 @@ class OcOutput:
         self._dedupe = dedupe_seconds
         self._clock = clock
         self._last_sent: dict[str, float] = {}
+        self.numbers_sent = 0
 
     def _allowed(self, key: str) -> bool:
         now = self._clock()
         last = self._last_sent.get(key)
         if last is not None and now - last < self._dedupe:
-            log.info("Skipping duplicate %s (sent %.1fs ago)", key, now - last)
+            log.info("[OC %s] skipped duplicate %s (sent %.1fs ago)", self._context().oc_ip, key, now - last)
             return False
         self._last_sent[key] = now
         return True
@@ -101,7 +102,9 @@ class OcOutput:
     def dial(self, number: str, reason: str) -> str | None:
         if not self._allowed(f"dial:{number}"):
             return None
-        self._responder.send_dial(self._context(), number)
+        if not self._responder.send_dial(self._context(), number):
+            return None
+        self.numbers_sent += 1
         return f"dial:{number}"
 
     def disconnect(self, reason: str) -> str | None:
@@ -122,7 +125,7 @@ class VoiceSession:
     def __init__(self, ctx: OcContext, cfg: Config, transcriber, responder: ResponseSender, vad,
                  on_end: Callable[["VoiceSession"], None]):
         self.ctx = ctx
-        self.started = self.last_audio = time.monotonic()
+        self.started = self.last_audio = self.last_request = time.monotonic()
         self._stop = threading.Event()
         self._on_end = on_end
         self._max_lag = float(cfg.get("live.max_lag_seconds", 1.5))
@@ -134,7 +137,10 @@ class VoiceSession:
         )
         self.segmenter = build_segmenter(cfg, vad)
         output = OcOutput(responder, lambda: self.ctx, float(cfg.get("dial.dedupe_seconds", 5)))
-        self.service = DialService(cfg, transcriber, output=output)
+        self.packets = 0
+        self.no_audio_warned = False
+        self.output = output
+        self.service = DialService(cfg, transcriber, output=output, tag=f"[OC {ctx.oc_ip}]")
         self._thread = threading.Thread(target=self._run, name=f"voice-session-{ctx.oc_ip}", daemon=True)
 
     def start(self) -> None:
@@ -142,12 +148,15 @@ class VoiceSession:
 
     def feed(self, data: bytes, address, now: float) -> None:
         self.last_audio = now
+        self.packets += 1
         self.source.put(data, address, now)
 
-    def update(self, ctx: OcContext) -> None:
-        """The OC asked again: use its newest details and forget a half-heard number."""
+    def update(self, ctx: OcContext, retry: bool = False) -> None:
+        """The OC asked again: use its newest details. A real new request forgets a half-heard number;
+        a retry (the same request repeated a moment later) must not, or a number being spoken is lost."""
         self.ctx = ctx
-        self.service.cancel_pending()
+        if not retry:
+            self.service.cancel_pending()
 
     def _run(self) -> None:
         try:
@@ -184,6 +193,8 @@ class VoiceServer:
         self._max_sessions = int(cfg.get("server.voice.max_sessions", 8))
         self._session_timeout = float(cfg.get("server.voice.session_timeout_seconds", 300))
         self._close_when_idle = float(cfg.get("server.voice.close_when_idle_seconds", 0))
+        self._no_audio_warning = float(cfg.get("server.voice.no_audio_warning_seconds", 3))
+        self._duplicate_window = float(cfg.get("server.control.duplicate_request_seconds", 5))
         self._matching = str(cfg.get("server.voice.audio_matching", "sender_ip"))
         if self._matching not in ("sender_ip", "latest_session"):
             raise ValueError("server.voice.audio_matching must be sender_ip or latest_session")
@@ -230,15 +241,20 @@ class VoiceServer:
         with self._lock:
             key = ctx.oc_ip
             session = self._sessions.get(key)
+            now = time.monotonic()
             if session is not None:
-                session.update(ctx)
+                retry = now - session.last_request < self._duplicate_window
+                session.last_request = now
+                session.update(ctx, retry=retry)
+                if retry:
+                    log.debug("Repeated request from OC %s: session kept as it is", key)
             else:
                 if len(self._sessions) >= self._max_sessions:
                     raise ServerBusy(f"already serving {self._max_sessions} OCs")
                 session = VoiceSession(ctx, self._cfg, self._transcriber, self._responder, self._vad_factory(), self._ended)
                 self._sessions[key] = session
                 session.start()
-                log.info("Voice session started for OC %s (%d active)", key, len(self._sessions))
+                log.info("[OC %s] Voice session opened (%d active): send the RTP to UDP port %d", key, len(self._sessions), self._port)
             self._ip_to_key[ctx.oc_ip] = key
             self._ip_to_key[ctx.request_addr[0]] = key   # audio may come from the machine the request came from
             self._latest = key
@@ -267,7 +283,12 @@ class VoiceServer:
                     self._latest = next(iter(self._sessions), None)
                 if not self._sessions:
                     self._idle_since = time.monotonic()
-        log.info("Voice session for OC %s ended (%d active)", key, self.session_count())
+        if session.packets == 0:
+            log.warning("[OC %s] Voice session closed: NO audio packets were received. Check that the OC sends RTP to "
+                        "UDP port %d of this machine (firewall, port, IP).", key, self._port)
+        else:
+            log.info("[OC %s] Voice session closed: %d audio packets, %d phrases heard, %d number(s) sent (%d active)",
+                     key, session.packets, session.service.phrases_heard, session.output.numbers_sent, self.session_count())
 
     def _lookup(self, ip: str) -> VoiceSession | None:
         with self._lock:
@@ -294,17 +315,27 @@ class VoiceServer:
                     session.feed(data, address, now)
                 elif address[0] not in self._warned:
                     self._warned.add(address[0])
-                    log.warning("Ignoring audio from %s: no OC request registered it", address[0])
+                    log.warning("Ignoring audio from %s: no OC start request came from this address", address[0])
             if now - last_sweep >= 1.0:
                 last_sweep = now
                 self._sweep(now)
 
     def _sweep(self, now: float) -> None:
         with self._lock:
-            stale = [s for s in self._sessions.values() if now - s.last_audio > self._session_timeout]
+            stale = [] if self._session_timeout <= 0 else [
+                s for s in self._sessions.values() if now - s.last_audio > self._session_timeout]
             idle_for = None if self._sessions or self._idle_since is None else now - self._idle_since
+            silent = [] if self._no_audio_warning <= 0 else [
+                s for s in self._sessions.values()
+                if s.packets == 0 and not s.no_audio_warned and now - s.started > self._no_audio_warning]
+        for session in silent:
+            session.no_audio_warned = True
+            log.warning("[OC %s] %.0f s after the start request and NO audio has reached UDP port %d. To see where the OC "
+                        "sends its RTP run: sudo tcpdump -ni any 'udp and src host %s' (the destination IP:port in that "
+                        "output is where it goes; it must be this machine and port %d)",
+                        session.ctx.oc_ip, self._no_audio_warning, self._port, session.ctx.oc_ip, self._port)
         for session in stale:
-            log.info("Voice session for OC %s closed: no audio for %.0f s", session.ctx.oc_ip, self._session_timeout)
+            log.info("[OC %s] No audio for %.0f s: closing the session", session.ctx.oc_ip, self._session_timeout)
             session.close()
         if self._close_when_idle > 0 and idle_for is not None and idle_for > self._close_when_idle:
             log.info("Voice server closed: no sessions for %.0f s (it reopens on the next request)", idle_for)
