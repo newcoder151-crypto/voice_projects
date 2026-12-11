@@ -1,5 +1,5 @@
-b2d06b5f16fa294f193727477c45fdbf  config/settings.yaml
+613cecbf01511feea090f46c7e6a1149  config/settings.yaml
 5c5f1705612861c2f648f2032f0b6bbd  voice/protocol/codec.py
 4baff962896140ee4275eef0a7519cba  tests/test_oc_server.py
 71173e343f0343541e7b590b75351d08  tests/test_protocol.py
-0bcfbef1c2e929b04ffb7fc8ada4a45b  README.md
+bb2fd586d9ab7f4a3472325e9fc9a42f  README.md

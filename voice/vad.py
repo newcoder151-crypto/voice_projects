@@ -102,7 +102,19 @@ class OnnxStreamingVAD:
         self._idle_frames = 0
 
 
-def build_streaming_vad(cfg: Config) -> StreamingVAD:
+def min_silence_ms(cfg: Config, project: str | None = None) -> float:
+    """Silence that closes a phrase. `<project>.live.min_silence_ms` overrides `live.vad.min_silence_ms`.
+
+    The voice dial wants a short wait (the command is short and the answer is needed quickly); transcription
+    keeps the longer default so sentences are not cut in pieces."""
+    if project:
+        override = cfg.get(f"{project}.live.min_silence_ms", None)
+        if override is not None:
+            return float(override)
+    return float(cfg.get("live.vad.min_silence_ms", 500))
+
+
+def build_streaming_vad(cfg: Config, project: str | None = None) -> StreamingVAD:
     import os
 
     import onnxruntime
@@ -124,7 +136,7 @@ def build_streaming_vad(cfg: Config) -> StreamingVAD:
     )
     gate = HysteresisGate(
         threshold=float(cfg.get("live.vad.threshold", 0.5)),
-        min_silence_frames=math.ceil(float(cfg.get("live.vad.min_silence_ms", 500)) / frame_ms),
+        min_silence_frames=math.ceil(min_silence_ms(cfg, project) / frame_ms),
         min_speech_frames=int(cfg.get("live.vad.min_speech_frames", 2)),
     )
     idle_seconds = float(cfg.get("live.vad.idle_reset_seconds", 30))

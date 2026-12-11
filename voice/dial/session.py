@@ -84,7 +84,8 @@ class DialSession:
             # ordinary talk: it ends a number that was being collected, otherwise it is ignored
             return self._other_words(tokens) if self.collecting else []
         if self._min_confidence is not None and confidence is not None and confidence < self._min_confidence:
-            log.debug("Ignored a low-confidence phrase (%.2f): %r", confidence, text)
+            log.info("Ignored a phrase with a dial command: Whisper was only %.2f sure (dial.min_confidence is %.2f): %r",
+                     confidence, self._min_confidence, text)
             return []
         actions: list[DialAction] = []
         now = self._clock()

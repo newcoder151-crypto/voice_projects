@@ -96,6 +96,35 @@ Header and payload are parsed in two separate steps (`Protocol.parse_header`, th
 
 Values still marked CONFIRM in the config are assumptions: the sizes of Source ID, Destination ID, Message ID and Dial Number Length (1 byte each, because the values fit), and the two UDP ports and the OC's response port. Open `server.control.port` and `server.voice.port` in the firewall.
 
+## Why is the dial slow? The LATENCY timeline
+
+Every time a number or a disconnect is sent, the log (console and `logs/voice.log`, with milliseconds) shows one block that
+follows that command from the end of your speech to the message leaving:
+
+```
+12:04:31.482  INFO     [OC 10.0.0.5] LATENCY  DIAL 8783987359  (connect spoken)
+    total 940 ms from the end of speech  (target 1000 ms: within target)
+    stages (ms): silence-wait 320 | hand-over 0 | queue-wait 1 | model-wait 0 | prepare 38 | decode 570 | decide 1 | send 10
+           0 ms  +      0  you stopped speaking (estimated)
+         320 ms  +    320  silence confirmed, phrase closed (voice detector wait)
+         ...
+         940 ms  +     10  message sent on the network   <-- slowest is flagged on the line that took longest
+```
+
+| stage | what it is | what to change if it is the slow one |
+|---|---|---|
+| `silence-wait` | the voice detector waits for a short silence before it knows you finished | `dial.live.min_silence_ms` (lower = faster, but a long pause inside a number splits it into two phrases, which still works) |
+| `queue-wait` | the phrase waited behind an earlier phrase | speech recognition is slower than speech: use a faster model |
+| `model-wait` | another session was using the speech model | fewer parallel sessions, or a faster model |
+| `prepare` / `decode` | Whisper itself | `asr.compute_type`, `asr.decode.dial.beam_size`, or a smaller model (`asr.model_name` and `asr.model_path`, for example `small.en` or `medium.en`; download it on the staging machine with `scripts/download_models.py`). `large-v3-turbo` only speeds up the decoder, not the encoder that large-v3 shares with it |
+| `waited-for-connect` | "connect" was not heard, so the number waited for silence | check what Whisper heard (the `Heard:` line), or lower `dial.number_timeout_seconds` |
+| `decide` / `send` | the dial protocol and the network send | normally 0-10 ms |
+
+"you stopped speaking" is an estimate (the silence that confirmed the end is subtracted). The log also shows the time from the OC start
+request to the first audio packet, and how long each recognition took (`Heard: ... recognised in ... ms`). At start-up the model is run
+once on noise (`asr.warmup`); the log shows each warm-up run, and the last one is the normal speed of one phrase. Settings: `timing:` in
+`config/settings.yaml` (`enabled`, `target_ms`).
+
 ## Layout
 
 ```

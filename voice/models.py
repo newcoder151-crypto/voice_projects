@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -23,3 +23,7 @@ class Utterance:
     audio: np.ndarray
     start: float
     end: float
+    # Stage timestamps (time.monotonic() seconds) filled in on the way, see voice/timing.py.
+    marks: dict[str, float] = field(default_factory=dict)
+    # How much audio was waiting in the receive queue when the phrase closed (0 = processing keeps up).
+    backlog_s: float = 0.0

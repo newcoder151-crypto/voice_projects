@@ -6,6 +6,7 @@ import importlib.metadata
 import logging
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,8 @@ class Transcriber:
         # library default (5) multiplies decoder memory and can run a small GPU out of memory.
         self._best_of = int(cfg.get("asr.best_of", 1))
         self._filters: dict[str, SegmentFilter] = {}
+        self._stepped_down = False  # True after a GPU out-of-memory fallback: per-profile decode settings no longer apply
+        self._tls = threading.local()  # timing of the last transcription, per calling thread (sessions run in parallel)
         # Decoding without random re-sampling gives repeatable text and fewer invented sentences.
         temperature = cfg.get("asr.temperature", [0.0])
         self._temperature = [float(t) for t in temperature] if isinstance(temperature, (list, tuple)) else float(temperature)
@@ -79,6 +82,48 @@ class Transcriber:
                 "ASR model ready on device: %s (compute_type=%s, beam_size=%s)",
                 device, self._compute_type, self._beam_size,
             )
+
+    def last_timing(self) -> dict | None:
+        """Timing of the most recent transcription made by the calling thread, or None.
+
+        {"marks": {"asr_lock": t, "asr_setup": t, "asr_done": t}   time.monotonic() seconds, see voice/timing.py
+         "audio_seconds": ..., "beam_size": ..., "device": ..., "compute_type": ...}
+        """
+        return getattr(self._tls, "timing", None)
+
+    def warm_up(self, language: str | None = None, profile: str | None = None,
+                seconds: float = 3.0, runs: int = 2) -> list[float]:
+        """Run the model on a few seconds of faint noise so the FIRST real phrase is not slow.
+
+        The first run on a GPU initialises CUDA / cuDNN kernels and can take several seconds; without this
+        the first spoken command pays for it. Each run is logged: the last one shows the normal speed.
+        Returns the seconds taken by each run (empty if the warm-up failed; it never stops the program).
+        """
+        self.load()
+        rate = int(self._cfg.get("live.sample_rate", 16000))
+        rng = np.random.default_rng(0)
+        durations: list[float] = []
+        for number in range(1, max(1, runs) + 1):
+            audio = (rng.standard_normal(int(seconds * rate)) * 0.01).astype(np.float32)
+            started = time.monotonic()
+            try:
+                self.transcribe_array(audio, language=language, profile=profile)
+            except Exception:  # noqa: BLE001
+                log.warning("ASR warm-up failed; continuing without it", exc_info=True)
+                break
+            durations.append(time.monotonic() - started)
+            log.info("ASR warm-up run %d/%d: %.0f ms for %.1f s of audio%s", number, max(1, runs),
+                     durations[-1] * 1000, seconds, "  (first run: one-time GPU start-up)" if number == 1 else "")
+        return durations
+
+    def _decode_settings(self, profile: str | None) -> tuple[int, int]:
+        """beam_size and best_of for this profile: asr.decode.<profile> overrides the global values."""
+        beam, best_of = self._beam_size, self._best_of
+        if profile and not self._stepped_down:
+            override = self._cfg.get(f"asr.decode.{profile}", None) or {}
+            beam = int(override.get("beam_size", beam))
+            best_of = int(override.get("best_of", best_of))
+        return beam, best_of
 
     def _create_model(self) -> Any:
         from faster_whisper import WhisperModel  # imported lazily so tests need no GPU stack
@@ -120,9 +165,14 @@ class Transcriber:
         profile: str | None = None,
     ) -> list[Segment]:
         """Transcribe an already-cut phrase (float32, 16 kHz, mono). Times are shifted by offset."""
-        return self._run(audio, offset, language, initial_prompt, False, None, None, profile)
+        rate = int(self._cfg.get("live.sample_rate", 16000))
+        return self._run(audio, offset, language, initial_prompt, False, None, None, profile,
+                         audio_seconds=len(audio) / rate)
 
-    def _run(self, audio, offset, language, initial_prompt, vad_filter, vad_parameters, progress_label, profile=None) -> list[Segment]:
+    def _run(self, audio, offset, language, initial_prompt, vad_filter, vad_parameters, progress_label, profile=None,
+             audio_seconds=None) -> list[Segment]:
+        self._tls.timing = {"marks": {"asr_start": time.monotonic()}, "audio_seconds": audio_seconds,
+                            "beam_size": None, "device": self._device, "compute_type": self._compute_type}
         progress = FileProgress(
             progress_label or "",
             enabled=progress_label is not None,
@@ -157,12 +207,19 @@ class Transcriber:
         self.load(quiet=not announce)
         language = language or self._cfg.get("asr.language", None)
         done_until = segments[-1].end - offset if segments else -1.0
+        beam_size, best_of = self._decode_settings(profile)
+        timing = getattr(self._tls, "timing", None)
+        if timing is None:
+            timing = self._tls.timing = {"marks": {}, "audio_seconds": None}
+        timing.update(beam_size=beam_size, device=self._device, compute_type=self._compute_type)
+        marks = timing["marks"]
         with self._lock:
+            marks["asr_lock"] = time.monotonic()  # the model is ours: before this we waited for another recognition
             raw_segments, info = self._model.transcribe(
                 audio,
                 language=language,
-                beam_size=self._beam_size,
-                best_of=self._best_of,
+                beam_size=beam_size,
+                best_of=best_of,
                 temperature=self._temperature,
                 no_speech_threshold=self._no_speech_threshold,
                 log_prob_threshold=self._log_prob_threshold,
@@ -172,6 +229,7 @@ class Transcriber:
                 vad_parameters=vad_parameters or None,
                 condition_on_previous_text=False,
             )
+            marks["asr_setup"] = time.monotonic()  # transcribe() returned: audio prepared (the real decoding is lazy)
             progress.begin(getattr(info, "duration", 0.0))
             if announce:
                 probability = getattr(info, "language_probability", None)
@@ -204,6 +262,7 @@ class Transcriber:
                         language=info.language,
                     )
                 )
+            marks["asr_done"] = time.monotonic()
 
     def _segment_filter(self, profile: str) -> SegmentFilter:
         if profile not in self._filters:
@@ -215,6 +274,7 @@ class Transcriber:
         if not self._fallbacks:
             return False
         step = self._fallbacks.pop(0)
+        self._stepped_down = True
         self._device = str(step.get("device", self._device))
         self._compute_type = str(step.get("compute_type", self._compute_type))
         self._beam_size = int(step.get("beam_size", self._beam_size))

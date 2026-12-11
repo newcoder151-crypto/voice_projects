@@ -135,7 +135,7 @@ class VoiceSession:
         self.source = QueueAudioSource(
             decoder, int(cfg.get("live.frame_samples", 512)), int(cfg.get("live.sample_rate", 16000)), self._stop
         )
-        self.segmenter = build_segmenter(cfg, vad)
+        self.segmenter = build_segmenter(cfg, vad, "dial")
         output = OcOutput(responder, lambda: self.ctx, float(cfg.get("dial.dedupe_seconds", 5)))
         self.packets = 0
         self.no_audio_warned = False
@@ -147,6 +147,9 @@ class VoiceSession:
         self._thread.start()
 
     def feed(self, data: bytes, address, now: float) -> None:
+        if self.packets == 0:
+            log.info("[OC %s] first audio packet arrived %.0f ms after the start request", self.ctx.oc_ip,
+                     max(0.0, now - self.last_request) * 1000)
         self.last_audio = now
         self.packets += 1
         self.source.put(data, address, now)
@@ -187,7 +190,7 @@ class VoiceServer:
         self._transcriber = transcriber
         self._responder = responder
         self._stop = stop or threading.Event()
-        self._vad_factory = vad_factory or (lambda: build_streaming_vad(cfg))
+        self._vad_factory = vad_factory or (lambda: build_streaming_vad(cfg, "dial"))
         self._host = str(cfg.get("server.voice.host"))
         self._port = int(cfg.get("server.voice.port"))
         self._max_sessions = int(cfg.get("server.voice.max_sessions", 8))

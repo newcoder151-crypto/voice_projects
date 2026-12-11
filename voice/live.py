@@ -5,6 +5,7 @@ import logging
 import queue
 import sys
 import threading
+import time
 from collections import deque
 from typing import Callable
 
@@ -14,7 +15,7 @@ from voice.audio_sources import AudioSource, build_source
 from voice.config import Config
 from voice.models import Utterance
 from voice.progress import LiveMeter, set_active_meter
-from voice.vad import StreamingVAD, build_streaming_vad
+from voice.vad import StreamingVAD, build_streaming_vad, min_silence_ms
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,10 @@ class LiveSegmenter:
         max_utterance_sec: float = 20.0,
         trailing_silence_ms: int = 0,
         min_loudness_db: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
+        self._clock = clock
+        self._t_speech_start = 0.0
         self._vad = vad
         self._rate = sample_rate
         self._frame_sec = frame_samples / sample_rate
@@ -82,6 +86,7 @@ class LiveSegmenter:
         if not self._speaking:
             if event == "start":
                 self._speaking = True
+                self._t_speech_start = self._clock()
                 self._preroll_used = len(self._preroll)
                 self._start_time = now - self._preroll_used * self._frame_sec
                 self._buffer = list(self._preroll) + [frame]
@@ -105,6 +110,7 @@ class LiveSegmenter:
         return []
 
     def _finish(self, end_time: float, trailing_frames: int) -> list[Utterance]:
+        closed_at = self._clock()
         frames, self._buffer = self._buffer, []
         self._speaking = False
         speech_frames = len(frames) - self._preroll_used - trailing_frames
@@ -116,18 +122,24 @@ class LiveSegmenter:
             if level < self._min_loudness_db:
                 log.debug("Skipped a quiet sound (%.0f dBFS, limit %.0f)", level, self._min_loudness_db)
                 return []  # too quiet to be speech: sending it to Whisper only invites invented text
-        return [Utterance(audio=audio, start=self._start_time, end=end_time)]
+        marks = {
+            "speech_start": self._t_speech_start,
+            # the voice detector needs `trailing` of silence before it closes a phrase: the speech ended that much earlier
+            "speech_end_est": closed_at - trailing_frames * self._frame_sec,
+            "vad_end": closed_at,
+        }
+        return [Utterance(audio=audio, start=self._start_time, end=end_time, marks=marks)]
 
 
-def build_segmenter(cfg: Config, vad: StreamingVAD | None = None) -> LiveSegmenter:
+def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str | None = None) -> LiveSegmenter:
     return LiveSegmenter(
-        vad=vad or build_streaming_vad(cfg),
+        vad=vad or build_streaming_vad(cfg, project),
         sample_rate=int(cfg.get("live.sample_rate", 16000)),
         frame_samples=int(cfg.get("live.frame_samples", 512)),
         pre_roll_ms=int(cfg.get("live.pre_roll_ms", 300)),
         min_speech_ms=int(cfg.get("live.min_speech_ms", 250)),
         max_utterance_sec=float(cfg.get("live.max_utterance_sec", 20)),
-        trailing_silence_ms=int(cfg.get("live.vad.min_silence_ms", 500)),
+        trailing_silence_ms=int(min_silence_ms(cfg, project)),
         min_loudness_db=(None if cfg.get("live.min_loudness_db", None) is None else float(cfg.get("live.min_loudness_db"))),
     )
 
@@ -149,6 +161,7 @@ def run_live(
     pending: queue.Queue[Utterance | None] = queue.Queue(maxsize=max(1, max_pending))
 
     def enqueue(utterance: Utterance) -> None:
+        utterance.marks["queued"] = time.monotonic()
         try:
             pending.put_nowait(utterance)
         except queue.Full:
@@ -164,6 +177,7 @@ def run_live(
             item = pending.get()
             if item is None:
                 return
+            item.marks["dequeued"] = time.monotonic()
             if meter:
                 meter.set_busy(True)
             try:
@@ -187,6 +201,7 @@ def run_live(
                 log.warning("Audio processing was %.1f s behind real time: skipped %.1f s of audio", lag, skipped)
                 lag = 0.0
             for utterance in segmenter.feed(frame):
+                utterance.backlog_s = lag
                 enqueue(utterance)
             if meter:
                 meter.update(frame, segmenter.speaking, segmenter.vad_probability, lag if backlog else None)
@@ -211,7 +226,7 @@ def run_live_from_config(
         set_active_meter(meter)
     try:
         run_live(
-            build_source(cfg, project, stop), build_segmenter(cfg), handler, stop, meter,
+            build_source(cfg, project, stop), build_segmenter(cfg, None, project), handler, stop, meter,
             max_lag_seconds=float(cfg.get("live.max_lag_seconds", 1.5)),
             max_pending=int(cfg.get("live.max_pending_phrases", 8)),
         )

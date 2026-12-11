@@ -61,6 +61,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _warm_up(cfg: Config, transcriber, project: str) -> None:
+    """Run the model once before the first real phrase (asr.warmup) so the first command is not slow."""
+    if not cfg.get("asr.warmup.enabled", True):
+        return
+    dial = project in ("dial", "server")
+    language = cfg.get("dial.language" if dial else "transcribe.language", None) or cfg.get("asr.language", None)
+    transcriber.warm_up(
+        language=language, profile="dial" if dial else "transcribe",
+        seconds=float(cfg.get("asr.warmup.seconds", 3)), runs=int(cfg.get("asr.warmup.runs", 2)),
+    )
+
+
 def _run(args: argparse.Namespace) -> int:
     cfg = Config.load(args.config)
     setup_logging(cfg)
@@ -72,6 +84,8 @@ def _run(args: argparse.Namespace) -> int:
     from voice.asr import Transcriber
     transcriber = Transcriber(cfg)
     transcriber.load()
+    if args.project == "server" or args.mode in ("live", "watch"):
+        _warm_up(cfg, transcriber, args.project)
     if args.project == "server":
         from voice.server.app import run_server
         run_server(cfg, transcriber, stop)

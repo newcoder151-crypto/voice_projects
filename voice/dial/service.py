@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 from voice.config import Config
@@ -15,6 +16,7 @@ from voice.dial.parser import Lexer
 from voice.dial.sender import UdpSender
 from voice.dial.session import DialAction, DialSession
 from voice.models import Segment, Utterance
+from voice.timing import format_timeline
 
 log = logging.getLogger(__name__)
 
@@ -99,11 +101,17 @@ class DialService:
         self._tag = f"{tag} " if tag else ""
         self._show_heard = bool(tag)       # the OC server shows every phrase heard; dial live keeps it for DEBUG
         self.phrases_heard = 0
+        # latency timeline (see voice/timing.py): printed every time a number or a disconnect is sent
+        self._timing_enabled = bool(cfg.get("timing.enabled", True))
+        self._target_ms = cfg.get("timing.target_ms", 1000)
+        self._number_timeout = float(cfg.get("dial.number_timeout_seconds", 3))
+        self._trace: dict | None = None    # marks and notes of the phrase heard last
 
     # ---- turning protocol actions into output messages
-    def _execute(self, actions: list[DialAction]) -> list[str]:
+    def _execute(self, actions: list[DialAction], extra_marks: dict[str, float] | None = None) -> list[str]:
         sent = []
         for action in actions:
+            decided = time.monotonic()
             if action.kind == "dial":
                 log.info("%sDIAL NUMBER %s  (%s)", self._tag, action.number, action.reason)
                 message = self._output.dial(action.number, action.reason)
@@ -112,7 +120,30 @@ class DialService:
                 message = self._output.disconnect(action.reason)
             if message is not None:
                 sent.append(message)
+                self._log_timeline(action, decided, time.monotonic(), extra_marks)
         return sent
+
+    def _log_timeline(self, action: DialAction, decided: float, sent_at: float, extra_marks: dict[str, float] | None) -> None:
+        """Show what happened between the end of the speech and the message leaving, stage by stage."""
+        trace = self._trace
+        if not self._timing_enabled or trace is None:
+            return
+        marks = dict(trace["marks"])
+        marks.update(extra_marks or {})
+        marks["decision"], marks["sent"] = decided, sent_at
+        notes = {"asr_done": f'heard "{trace["heard"]}"'}
+        if "timer_fired" in marks:
+            notes["timer_fired"] = (f"'connect' was not heard, so the number waits dial.number_timeout_seconds "
+                                    f"({self._number_timeout:g} s) of silence")
+        asr = trace.get("asr") or {}
+        if asr.get("audio_seconds") is not None:
+            notes["asr_setup"] = (f"{asr['audio_seconds']:.1f} s of audio, beam_size={asr.get('beam_size')}, "
+                                  f"device={asr.get('device')}, compute_type={asr.get('compute_type')}")
+        if trace.get("backlog_s", 0.0) > 0.1:
+            notes["vad_end"] = f"WARNING: {trace['backlog_s'] * 1000:.0f} ms of audio was waiting, processing is behind real time"
+        what = f"DIAL {action.number}" if action.kind == "dial" else "DISCONNECT"
+        log.info("%s", format_timeline(f"{self._tag}LATENCY  {what}  ({action.reason})", marks, notes,
+                                       self._target_ms, prefix=""))
 
     def handle_segments(self, segments: list[Segment]) -> list[str]:
         """Feed transcribed phrases to the protocol and send what they trigger."""
@@ -136,7 +167,7 @@ class DialService:
 
     def _on_timer(self) -> None:
         with self._lock:
-            self._execute(self._session.tick())
+            self._execute(self._session.tick(), {"timer_fired": time.monotonic()})
             self._arm_timer()
 
     # ---- inputs
@@ -146,6 +177,7 @@ class DialService:
         )
         log.info("%s: %s", Path(path).name, " ".join(s.text for s in segments) or "(no speech)")
         with self._lock:
+            self._trace = None  # files have no end-of-speech moment to measure from
             sent = self.handle_segments(segments)
             sent += self._execute(self._session.flush())
             self._arm_timer()
@@ -154,15 +186,38 @@ class DialService:
         return sent
 
     def handle_utterance(self, utterance: Utterance) -> list[str]:
+        started = time.monotonic()
         segments = self._transcriber.transcribe_array(
             utterance.audio, offset=utterance.start, language=self._language,
             initial_prompt=self._prompt, profile=self.PROFILE,
         )
+        finished = time.monotonic()
+        last_timing = getattr(self._transcriber, "last_timing", None)
+        asr = last_timing() if callable(last_timing) else None
+        marks = dict(utterance.marks)
+        marks.update((asr or {}).get("marks", {}))
+        detail = self._stage_summary(marks)
         for seg in segments:
             self.phrases_heard += 1
             log.log(logging.INFO if self._show_heard else logging.DEBUG,
-                    '%sHeard: "%s"  (confidence %.2f)', self._tag, seg.text.strip(), seg.confidence or 0.0)
-        return self.handle_segments(segments)
+                    '%sHeard: "%s"  (confidence %.2f, recognised in %.0f ms%s)',
+                    self._tag, seg.text.strip(), seg.confidence or 0.0, (finished - started) * 1000, detail)
+        marks.setdefault("asr_done", finished)
+        trace = {"marks": marks, "asr": asr, "backlog_s": utterance.backlog_s,
+                 "heard": " ".join(s.text.strip() for s in segments)}
+        with self._lock:
+            self._trace = trace
+            return self.handle_segments(segments)
+
+    @staticmethod
+    def _stage_summary(marks: dict[str, float]) -> str:
+        """': waited in queue 0, model-wait 0, prepare 40, decode 4600' (ms) for the Heard line."""
+        parts = []
+        for label, first, last in (("waited in queue", "queued", "dequeued"), ("model-wait", "asr_start", "asr_lock"),
+                                   ("prepare", "asr_lock", "asr_setup"), ("decode", "asr_setup", "asr_done")):
+            if first in marks and last in marks:
+                parts.append(f"{label} {(marks[last] - marks[first]) * 1000:.0f}")
+        return ": " + ", ".join(parts) if parts else ""
 
     def cancel_pending(self) -> None:
         """Forget a number that was only partly heard."""

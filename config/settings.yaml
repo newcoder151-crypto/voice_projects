@@ -51,12 +51,24 @@ asr:
   oom_fallback: # tried in order if the GPU still runs out of memory during a run
     - { compute_type: int8, beam_size: 1 }
     - { device: cpu, compute_type: int8, beam_size: 1 }
+  decode: # per-project decoding settings; they replace beam_size / best_of above for that project only
+    dial:
+      beam_size: 1 # greedy decoding: a dial command is short and clear, and this is the fastest setting
+    transcribe: {} # transcription keeps the global beam_size
+  warmup: # run the model once at start-up, so the first spoken command does not pay the one-time GPU start-up cost
+    enabled: true
+    runs: 2 # the log shows each run; the last one is the normal speed of one phrase
+    seconds: 3 # length of the noise clip used for the warm-up
   language: null # null = auto-detect; per-project values below override this
   file_vad: # VAD used by faster-whisper for audio files
     threshold: 0.5
     min_speech_duration_ms: 250
     min_silence_duration_ms: 500
     speech_pad_ms: 200
+
+timing: # where does the time go between the end of the speech and the message being sent?
+  enabled: true # one LATENCY timeline in the log every time a number or a disconnect is sent
+  target_ms: 1000 # the timeline says OVER TARGET when it took longer than this
 
 progress:
   enabled: true
@@ -111,6 +123,8 @@ live:
   max_pending_phrases: 8 # phrases waiting for recognition; the oldest is dropped beyond this
 
 dial: # Project 1: voice dial
+  live:
+    min_silence_ms: 800 # silence that closes a phrase for the dial (live.vad.min_silence_ms is used by transcription). It must be longer than the pause you make inside a number ("1800 ... 4038"), or the number is cut into two phrases. Lower it once recognition is fast.
   rtp:
     port: 5004 # UDP port for the audio that carries dial commands
   input_dir: data/dial/input
@@ -154,7 +168,7 @@ dial: # Project 1: voice dial
   min_digits: 3
   max_digits: 15
   number_pattern: null # optional regex the final number must match, e.g. "^[0-9]{10}$"
-  min_confidence: 0.5 # a phrase with a dial command is ignored if Whisper is less sure than this
+  min_confidence: 0.4 # a phrase with a dial command is ignored (and logged) if Whisper is less sure than this; asr.filters.dial already drops phrases below about 0.37
   max_digits_per_second: 6 # more digits than people can speak in that time means noise, not speech
   dedupe_seconds: 5 # the same message is not sent twice within this time
   udp:
