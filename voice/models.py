@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -27,3 +28,5 @@ class Utterance:
     marks: dict[str, float] = field(default_factory=dict)
     # How much audio was waiting in the receive queue when the phrase closed (0 = processing keeps up).
     backlog_s: float = 0.0
+    # Streaming recognition (asr.backend: sherpa): the recogniser already heard this phrase while it was spoken.
+    stream: Any = None

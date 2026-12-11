@@ -29,7 +29,9 @@ def test_config_load_missing_file(tmp_path):
         Config.load(tmp_path / "missing.yaml")
 
 
-def test_missing_model_gives_clean_message(tmp_path, capsys):
+@pytest.mark.parametrize("backend, message", [("whisper", "ASR model folder not found"),
+                                              ("sherpa", "sherpa-onnx model folder not found")])
+def test_missing_model_gives_clean_message(tmp_path, capsys, backend, message):
     import yaml
     from voice.cli import main
 
@@ -37,9 +39,10 @@ def test_missing_model_gives_clean_message(tmp_path, capsys):
     (root / "config").mkdir(parents=True)
     from pathlib import Path
     data = yaml.safe_load((Path(__file__).resolve().parent.parent / "config" / "settings.yaml").read_text())
+    data["asr"]["backend"] = backend
     cfg_file = root / "config" / "settings.yaml"
     cfg_file.write_text(yaml.safe_dump(data))
     assert main(["--config", str(cfg_file), "dial", "live"]) == 1
     err = capsys.readouterr().err
-    assert "ASR model folder not found" in err and "download_models.py" in err
+    assert message in err and "download_models.py" in err
     assert "Traceback" not in err

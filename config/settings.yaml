@@ -12,15 +12,42 @@ logging:
   backup_count: 5
 
 asr:
-  # large-v3 is the most accurate and wants a GPU. If the target turns out to have no GPU,
-  # use a smaller model (e.g. small.en for English only, or medium) and change both lines below.
-  model_name: large-v3 # only used by scripts/download_models.py on the staging machine
-  model_path: models/asr/faster-whisper-large-v3
-  device: auto # auto = GPU if one is found, otherwise CPU; or force cuda / cpu
+  # backend: which speech recogniser the voice dial and the OC server use.
+  #   sherpa  = sherpa-onnx STREAMING model: it listens while the number is being spoken, so after the OC's STOP only
+  #             the last fraction of a second is left to decode (tens of milliseconds, on the CPU, no GPU needed).
+  #   whisper = faster-whisper (settings below): decodes the whole phrase after the STOP, slow on a weak GPU.
+  # `transcribe` (speech to text files) always uses Whisper.
+  backend: whisper
+  sherpa:
+    model_name: sherpa-onnx-streaming-zipformer-en-2023-06-26 # only used by scripts/download_models.py on the staging machine
+    model_dir: models/asr/sherpa-onnx-streaming-zipformer-en-2023-06-26
+    encoder: encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx # file names inside model_dir
+    decoder: decoder-epoch-99-avg-1-chunk-16-left-128.onnx
+    joiner: joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx
+    tokens: tokens.txt
+    num_threads: 2 # CPU threads for recognition (a streaming model needs little; raise to 4 if several OCs talk at once)
+    provider: cpu # cpu | cuda (cuda needs the GPU build of sherpa-onnx; the CPU build is already fast enough)
+    decoding_method: greedy_search # fastest
+    feature_dim: 80
+    tail_padding_seconds: 0.4 # silence added after the phrase so the model emits its last words
+    # Optional: make the model prefer these words. Empty = off (recommended to start with). If digits or "dial" /
+    # "connect" are misheard on real calls, try [dial, connect, disconnect, zero, one, two, three, four, five, six, seven, eight, nine].
+    # It switches to modified_beam_search and needs bpe.vocab in model_dir (scripts/download_models.py creates it).
+    # Too high a score can make noise sound like "dial", so raise it slowly.
+    hotwords: []
+    hotwords_score: 3.0
+    bpe_vocab: bpe.vocab
+  # ---- Whisper settings (backend: whisper, and the transcribe project)
+  # small.en: English only. More accurate than base.en on telephone digits (base.en inserted extra digits), and
+  # about 2-3x its decode time. If it is over the time target, try tiny.en or base.en (faster, less accurate).
+  # After changing both lines run on the staging machine:  python scripts/download_models.py
+  model_name: small.en # only used by scripts/download_models.py on the staging machine
+  model_path: models/asr/faster-whisper-small.en
+  device: cuda # cuda = use the GPU (stops with an error if it cannot, instead of silently using the CPU); auto = GPU if found, else CPU; cpu
   device_index: 0
-  # large-v3 in float16 needs about 5 GB of GPU memory. int8_float16 needs about half of that
-  # with almost no loss of accuracy. Use float16 only if you have plenty of GPU memory.
-  compute_type: int8_float16
+  # float32 was measured fastest on this GPU (base.en: 0.5 s; float16 was several times slower). It fits easily in GPU
+  # memory. Compare float16 / int8_float16 / int8 with scripts/bench_asr.py. On a CPU use int8.
+  compute_type: float32
   beam_size: 5
   temperature: [0.0] # no random re-sampling: repeatable text and fewer invented sentences
   no_speech_threshold: 0.6
@@ -54,6 +81,8 @@ asr:
   decode: # per-project decoding settings; they replace beam_size / best_of above for that project only
     dial:
       beam_size: 1 # greedy decoding: a dial command is short and clear, and this is the fastest setting
+      without_timestamps: true # no timestamp tokens: fewer tokens to decode. The phrase becomes one segment (start 0, end = clip length)
+      max_new_tokens: 48 # "dial" + 15 digits + "connect" fits easily; stops a runaway decode
     transcribe: {} # transcription keeps the global beam_size
   warmup: # run the model once at start-up, so the first spoken command does not pay the one-time GPU start-up cost
     enabled: true
@@ -63,7 +92,7 @@ asr:
   file_vad: # VAD used by faster-whisper for audio files
     threshold: 0.5
     min_speech_duration_ms: 250
-    min_silence_duration_ms: 500
+    min_silence_duration_ms: 200
     speech_pad_ms: 200
 
 timing: # where does the time go between the end of the speech and the message being sent?

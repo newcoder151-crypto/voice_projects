@@ -43,6 +43,7 @@ class Transcriber:
         self._model: Any = None
         self._lock = threading.Lock()
         self._device = str(cfg.get("asr.device", "auto"))
+        self._actual_device: str | None = None  # what the model really runs on (set by load): auto may pick the CPU
         self._compute_type = str(cfg.get("asr.compute_type", "auto"))
         self._beam_size = int(cfg.get("asr.beam_size", 5))
         # Hypotheses sampled when Whisper retries a doubtful segment at a higher temperature. The
@@ -77,6 +78,12 @@ class Transcriber:
             log.log(log_level, "Loading ASR model from %s", model_path)
             self._model = self._create_model()
             device = getattr(getattr(self._model, "model", None), "device", "unknown")
+            self._actual_device = str(device)
+            if self._device == "cuda" and self._actual_device == "cpu":
+                raise RuntimeError(f"asr.device is cuda but the model loaded on {self._actual_device}")
+            if self._device == "auto" and self._actual_device == "cpu":
+                log.warning("asr.device is auto and NO GPU was found: running on the CPU (slow). "
+                            "Set asr.device: cuda to see the reason, or install the CUDA libraries (requirements-gpu.txt)")
             log.log(
                 log_level,
                 "ASR model ready on device: %s (compute_type=%s, beam_size=%s)",
@@ -125,6 +132,21 @@ class Transcriber:
             best_of = int(override.get("best_of", best_of))
         return beam, best_of
 
+    def _decode_extras(self, profile: str | None) -> dict:
+        """Extra faster-whisper options for this profile (asr.decode.<profile>): only the ones that are set.
+
+        without_timestamps: skip the timestamp tokens; a short phrase becomes ONE segment (start 0, end = clip length).
+        max_new_tokens:     hard limit on the tokens generated for a phrase; stops a runaway decode.
+        """
+        extras: dict = {}
+        if profile and not self._stepped_down:
+            override = self._cfg.get(f"asr.decode.{profile}", None) or {}
+            if override.get("without_timestamps") is not None:
+                extras["without_timestamps"] = bool(override["without_timestamps"])
+            if override.get("max_new_tokens") is not None:
+                extras["max_new_tokens"] = int(override["max_new_tokens"])
+        return extras
+
     def _create_model(self) -> Any:
         from faster_whisper import WhisperModel  # imported lazily so tests need no GPU stack
 
@@ -172,7 +194,7 @@ class Transcriber:
     def _run(self, audio, offset, language, initial_prompt, vad_filter, vad_parameters, progress_label, profile=None,
              audio_seconds=None) -> list[Segment]:
         self._tls.timing = {"marks": {"asr_start": time.monotonic()}, "audio_seconds": audio_seconds,
-                            "beam_size": None, "device": self._device, "compute_type": self._compute_type}
+                            "beam_size": None, "device": self._actual_device or self._device, "compute_type": self._compute_type}
         progress = FileProgress(
             progress_label or "",
             enabled=progress_label is not None,
@@ -208,10 +230,11 @@ class Transcriber:
         language = language or self._cfg.get("asr.language", None)
         done_until = segments[-1].end - offset if segments else -1.0
         beam_size, best_of = self._decode_settings(profile)
+        extras = self._decode_extras(profile)
         timing = getattr(self._tls, "timing", None)
         if timing is None:
             timing = self._tls.timing = {"marks": {}, "audio_seconds": None}
-        timing.update(beam_size=beam_size, device=self._device, compute_type=self._compute_type)
+        timing.update(beam_size=beam_size, device=self._actual_device or self._device, compute_type=self._compute_type)
         marks = timing["marks"]
         with self._lock:
             marks["asr_lock"] = time.monotonic()  # the model is ours: before this we waited for another recognition
@@ -228,6 +251,7 @@ class Transcriber:
                 vad_filter=vad_filter,
                 vad_parameters=vad_parameters or None,
                 condition_on_previous_text=False,
+                **extras,
             )
             marks["asr_setup"] = time.monotonic()  # transcribe() returned: audio prepared (the real decoding is lazy)
             progress.begin(getattr(info, "duration", 0.0))

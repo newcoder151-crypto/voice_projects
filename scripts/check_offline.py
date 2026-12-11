@@ -53,12 +53,27 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         report(False, "voice activity model", str(exc))
 
+    if str(cfg.get("asr.backend", "whisper")) == "sherpa":
+        try:
+            import sherpa_onnx  # noqa: F401
+
+            report(True, "import sherpa_onnx", str(getattr(sherpa_onnx, "__version__", "")))
+        except Exception as exc:  # noqa: BLE001
+            report(False, "import sherpa_onnx", str(exc))
+        sherpa_dir = cfg.path("asr.sherpa.model_dir")
+        names = [str(cfg.get(f"asr.sherpa.{key}")) for key in ("tokens", "encoder", "decoder", "joiner")]
+        absent = [n for n in names if not (sherpa_dir / n).is_file()]
+        report(sherpa_dir.is_dir() and not absent, "sherpa-onnx model folder", str(sherpa_dir) + (f"  missing: {absent}" if absent else ""))
+        if not sherpa_dir.is_dir() or absent:
+            print("       fix: run  python scripts/download_models.py  (needs internet once), "
+                  "or copy bundle/models into models/")
     model_path = cfg.path("asr.model_path")
     model_ok = model_path.is_dir() and (model_path / "model.bin").is_file()
-    report(model_ok, "ASR model folder", str(model_path))
-    if not model_ok:
-        print("       fix: run  python scripts/download_models.py  (needs internet once), "
-              "or copy bundle/models into models/")
+    if str(cfg.get("asr.backend", "whisper")) != "sherpa":  # with sherpa the Whisper model is only needed by `transcribe`
+        report(model_ok, "ASR model folder", str(model_path))
+        if not model_ok:
+            print("       fix: run  python scripts/download_models.py  (needs internet once), "
+                  "or copy bundle/models into models/")
 
     device = str(cfg.get("asr.device"))
     try:

@@ -131,8 +131,51 @@ class LiveSegmenter:
         return [Utterance(audio=audio, start=self._start_time, end=end_time, marks=marks)]
 
 
-def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str | None = None) -> LiveSegmenter:
-    return LiveSegmenter(
+class StreamingLiveSegmenter(LiveSegmenter):
+    """LiveSegmenter that also hands every frame of a phrase to a streaming recogniser while it is spoken.
+
+    `engine` is a SherpaTranscriber: begin() / feed(stream, audio) / discard(stream). The finished Utterance
+    carries the stream (utterance.stream), so only the last fraction of a second is left to decode at the end.
+    """
+
+    def __init__(self, *args, engine, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._engine = engine
+        self._stream = None
+
+    def reset(self) -> None:
+        self._engine.discard(self._stream)
+        self._stream = None
+        super().reset()
+
+    def feed(self, frame: np.ndarray) -> list[Utterance]:
+        was_speaking = self._speaking
+        out = super().feed(frame)
+        if not was_speaking and self._speaking:      # a phrase just started: give the recogniser the pre-roll too
+            self._stream = self._engine.begin()
+            self._engine.feed(self._stream, np.concatenate(self._buffer))
+        elif was_speaking and self._stream is not None:
+            self._engine.feed(self._stream, frame)   # the last frame of a phrase is part of it
+        return self._attach(out)
+
+    def flush(self) -> list[Utterance]:
+        return self._attach(super().flush())
+
+    def _attach(self, utterances: list[Utterance]) -> list[Utterance]:
+        if self._speaking:
+            return utterances
+        stream, self._stream = self._stream, None
+        if utterances:
+            utterances[0].stream = stream
+        else:
+            self._engine.discard(stream)             # too short or too quiet: the phrase was dropped
+        return utterances
+
+
+def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str | None = None,
+                    engine=None) -> LiveSegmenter:
+    kwargs = {"engine": engine} if engine is not None else {}
+    return (StreamingLiveSegmenter if engine is not None else LiveSegmenter)(
         vad=vad or build_streaming_vad(cfg, project),
         sample_rate=int(cfg.get("live.sample_rate", 16000)),
         frame_samples=int(cfg.get("live.frame_samples", 512)),
@@ -141,6 +184,7 @@ def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str |
         max_utterance_sec=float(cfg.get("live.max_utterance_sec", 20)),
         trailing_silence_ms=int(min_silence_ms(cfg, project)),
         min_loudness_db=(None if cfg.get("live.min_loudness_db", None) is None else float(cfg.get("live.min_loudness_db"))),
+        **kwargs,
     )
 
 
@@ -218,7 +262,8 @@ def run_live(
 
 
 def run_live_from_config(
-    cfg: Config, handler: Callable[[Utterance], None], stop: threading.Event, project: str | None = None
+    cfg: Config, handler: Callable[[Utterance], None], stop: threading.Event, project: str | None = None,
+    engine=None,
 ) -> None:
     meter = None
     if cfg.get("progress.live_meter", True) and sys.stderr.isatty():
@@ -226,7 +271,7 @@ def run_live_from_config(
         set_active_meter(meter)
     try:
         run_live(
-            build_source(cfg, project, stop), build_segmenter(cfg, None, project), handler, stop, meter,
+            build_source(cfg, project, stop), build_segmenter(cfg, None, project, engine), handler, stop, meter,
             max_lag_seconds=float(cfg.get("live.max_lag_seconds", 1.5)),
             max_pending=int(cfg.get("live.max_pending_phrases", 8)),
         )

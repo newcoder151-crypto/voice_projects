@@ -81,8 +81,12 @@ def _run(args: argparse.Namespace) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
 
-    from voice.asr import Transcriber
-    transcriber = Transcriber(cfg)
+    if str(cfg.get("asr.backend", "whisper")) == "sherpa" and args.project in ("dial", "server"):
+        from voice.asr_sherpa import SherpaTranscriber  # streaming recognition, see asr.sherpa in settings.yaml
+        transcriber = SherpaTranscriber(cfg)
+    else:  # Whisper (also used by the transcribe project, which needs real sentences and timestamps)
+        from voice.asr import Transcriber
+        transcriber = Transcriber(cfg)
     transcriber.load()
     if args.project == "server" or args.mode in ("live", "watch"):
         _warm_up(cfg, transcriber, args.project)
@@ -117,7 +121,8 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             from voice.live import run_live_from_config
-            run_live_from_config(cfg, service.handle_utterance, stop, args.project)
+            run_live_from_config(cfg, service.handle_utterance, stop, args.project,
+                                 engine=transcriber if getattr(transcriber, "streaming", False) else None)
     finally:
         service.close()
     return 0

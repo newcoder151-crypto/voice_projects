@@ -135,7 +135,8 @@ class VoiceSession:
         self.source = QueueAudioSource(
             decoder, int(cfg.get("live.frame_samples", 512)), int(cfg.get("live.sample_rate", 16000)), self._stop
         )
-        self.segmenter = build_segmenter(cfg, vad, "dial")
+        engine = transcriber if getattr(transcriber, "streaming", False) else None  # sherpa: decode while speaking
+        self.segmenter = build_segmenter(cfg, vad, "dial", engine)
         output = OcOutput(responder, lambda: self.ctx, float(cfg.get("dial.dedupe_seconds", 5)))
         self.packets = 0
         self.no_audio_warned = False

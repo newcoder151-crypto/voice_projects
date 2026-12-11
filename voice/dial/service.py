@@ -187,10 +187,15 @@ class DialService:
 
     def handle_utterance(self, utterance: Utterance) -> list[str]:
         started = time.monotonic()
-        segments = self._transcriber.transcribe_array(
-            utterance.audio, offset=utterance.start, language=self._language,
-            initial_prompt=self._prompt, profile=self.PROFILE,
-        )
+        if getattr(utterance, "stream", None) is not None and hasattr(self._transcriber, "finish"):
+            # streaming recognition: the phrase was already decoded while it was spoken; only the end is left
+            segments = self._transcriber.finish(utterance.stream, offset=utterance.start,
+                                                audio_seconds=len(utterance.audio) / 16000)
+        else:
+            segments = self._transcriber.transcribe_array(
+                utterance.audio, offset=utterance.start, language=self._language,
+                initial_prompt=self._prompt, profile=self.PROFILE,
+            )
         finished = time.monotonic()
         last_timing = getattr(self._transcriber, "last_timing", None)
         asr = last_timing() if callable(last_timing) else None
