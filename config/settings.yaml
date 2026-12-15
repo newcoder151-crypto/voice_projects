@@ -160,6 +160,7 @@ dial: # Project 1: voice dial
   # Protocol:  "Dial 8783987359 Connect"  -> UDP message 018783987359   (opcode 01 + number)
   #            "Disconnect"               -> UDP message 02             (opcode 02)
   # "Connect" is optional: a number without it is sent after number_timeout_seconds of silence.
+  # dial.digits (below) also sends every digit on its own, on a second thread, as it is recognised.
   language: en # Indian English is English; forcing it stops language-guessing errors
   initial_prompt: null # leave empty: a prompt makes Whisper repeat it on silence and noise
   words: # what the speaker says (add accent variants if Whisper writes them differently)
@@ -188,10 +189,27 @@ dial: # Project 1: voice dial
       "of",
       "for",
     ]
+  # The number is sent as ONE message as before (opcode + number, see udp.dial_template). In ADDITION a second thread
+  # sends the digits one by one, as soon as they are recognised, as separate messages (opcodes.digit + the digit,
+  # see udp.digit_template). Nothing in this block waits for "connect", for the end of the phrase or for the STOP request.
+  digits:
+    enabled: true # false = only the whole number is sent
+    # Whisper decodes a phrase only when it is finished, so while you are still speaking the phrase so far is decoded
+    # again every interim_seconds, on its own thread. A digit is sent when two decodes in a row agree on it (Whisper
+    # often changes its mind about earlier words, and a digit that has been sent cannot be taken back).
+    # Smaller = digits leave sooner but the GPU is busier and the end-of-phrase decode may wait for the running one.
+    # 0 = no interim decoding: the digits then go out one by one right after the phrase is decoded.
+    interim_seconds: 0.4
+    min_audio_seconds: 0.8 # no interim decode of less audio than this
+    # The whole number (and a hang-up) is always sent AFTER the digits that were heard before it. It waits for them
+    # at most this long (a stuck network must not block the number forever).
+    max_wait_seconds: 1.0
   opcodes:
     dial: "01" # sent in front of the number
+    digit: "01" # sent in front of every single digit (dial.digits)
     disconnect: "02" # sent alone
   number_timeout_seconds: 3 # silence that ends a number when "connect" was not spoken
+  send_pending_on_stop: true # a number that is still waiting for "connect" / the silence timeout is sent at once when the STOP request (or Ctrl-C) ends the session; false = it is dropped
   dial_timeout_seconds: 8 # "dial" with no digits after it is forgotten after this long
   send_after_digits: null # e.g. 10 = send as soon as 10 digits were heard (null = wait for connect / silence)
   min_digits: 3
@@ -204,6 +222,7 @@ dial: # Project 1: voice dial
     host: 127.0.0.1 # CHANGE: address of the receiver on the network
     port: 9000 # CHANGE: port of the receiver
     dial_template: "{opcode}{number}" # 01 + number
+    digit_template: "{opcode}{digit}" # 01 + one digit (dial.digits), e.g. 018 then 017 then 018
     disconnect_template: "{opcode}" # 02
     encoding: utf-8
     dry_run: false # true = log the message instead of sending it

@@ -108,15 +108,28 @@ class SherpaTranscriber:
         with self._lock:
             return SherpaStream(self._rec.create_stream())
 
-    def feed(self, stream: SherpaStream, audio: np.ndarray) -> None:
-        """Give the recogniser more audio (float32, 16 kHz, mono) and decode whatever is complete."""
+    def feed(self, stream: SherpaStream, audio: np.ndarray) -> bool:
+        """Give the recogniser more audio (float32, 16 kHz, mono) and decode whatever is complete.
+
+        Returns True if something was decoded, i.e. the text so far (partial_text) may have grown."""
         if stream.finished or len(audio) == 0:
-            return
+            return False
         stream.samples += len(audio)
+        decoded = False
         with self._lock:
             stream.handle.accept_waveform(self._rate, np.ascontiguousarray(audio, dtype=np.float32))
             while self._rec.is_ready(stream.handle):
                 self._rec.decode_stream(stream.handle)
+                decoded = True
+        return decoded
+
+    def partial_text(self, stream: SherpaStream) -> str:
+        """What has been recognised so far in the phrase that is still being spoken."""
+        with self._lock:
+            if stream.finished or stream.handle is None:
+                return ""
+            result = self._rec.get_result(stream.handle)
+        return " ".join(str(getattr(result, "text", result)).split())
 
     def discard(self, stream: SherpaStream | None) -> None:
         if stream is not None:

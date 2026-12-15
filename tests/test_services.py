@@ -129,12 +129,21 @@ def test_a_doubtful_dial_command_is_ignored(dial):
     assert drain(sock) == []
 
 
-def test_closing_does_not_send_an_unfinished_number(dial):
+def test_closing_does_not_send_an_unfinished_number_when_send_pending_on_stop_is_off(dial):
     build, sock = dial
-    service = build(FakeTranscriber("Dial 8783987359"), **{"dial.number_timeout_seconds": 0.2})
+    service = build(FakeTranscriber("Dial 8783987359"), **{"dial.number_timeout_seconds": 5, "dial.send_pending_on_stop": False})
     service.handle_utterance(utt())
     service.close()
     assert drain(sock, wait=0.8) == []
+
+
+def test_a_number_without_connect_is_sent_when_the_stop_comes_before_the_silence_timeout(dial):
+    build, sock = dial
+    service = build(FakeTranscriber("Dial 8783987359"), **{"dial.number_timeout_seconds": 5})
+    service.handle_utterance(utt())
+    assert drain(sock, wait=0.3) == []          # still waiting for connect / the silence timeout
+    service.close()                             # the STOP request
+    assert drain(sock, wait=0.5) == [b"018783987359"]
 
 
 def test_opcodes_and_templates_come_from_the_config(dial):

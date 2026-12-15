@@ -34,6 +34,7 @@ def make_cfg(tmp_path):
         data["paths"]["state_dir"] = str(tmp_path / "state")
         data["paths"]["log_dir"] = str(tmp_path / "logs")
         data["transcribe"]["output_dir"] = str(tmp_path / "out")
+        data["dial"]["digits"]["enabled"] = False  # the older tests check whole-number sending; the digit thread has its own tests
         for dotted, value in (overrides or {}).items():
             node = data
             *parents, last = dotted.split(".")

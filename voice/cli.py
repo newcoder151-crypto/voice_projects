@@ -122,7 +122,9 @@ def _run(args: argparse.Namespace) -> int:
         else:
             from voice.live import run_live_from_config
             run_live_from_config(cfg, service.handle_utterance, stop, args.project,
-                                 engine=transcriber if getattr(transcriber, "streaming", False) else None)
+                                 engine=transcriber if getattr(transcriber, "streaming", False) else None,
+                                 on_partial=getattr(service, "handle_partial", None),
+                                 interim=service.interim_hook() if hasattr(service, "interim_hook") else None)
     finally:
         service.close()
     return 0

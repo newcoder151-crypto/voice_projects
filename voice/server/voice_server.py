@@ -89,6 +89,7 @@ class OcOutput:
         self._clock = clock
         self._last_sent: dict[str, float] = {}
         self.numbers_sent = 0
+        self.digits_sent = 0
 
     def _allowed(self, key: str) -> bool:
         now = self._clock()
@@ -106,6 +107,13 @@ class OcOutput:
             return None
         self.numbers_sent += 1
         return f"dial:{number}"
+
+    def digit(self, digit: str, reason: str) -> str | None:
+        """One digit, answered at once as a response with a one-digit number. Never de-duplicated (5 5 is two answers)."""
+        if not self._responder.send_dial(self._context(), digit):
+            return None
+        self.digits_sent += 1
+        return f"digit:{digit}"
 
     def disconnect(self, reason: str) -> str | None:
         allowed = self._allowed("disconnect")
@@ -136,7 +144,9 @@ class VoiceSession:
             decoder, int(cfg.get("live.frame_samples", 512)), int(cfg.get("live.sample_rate", 16000)), self._stop
         )
         engine = transcriber if getattr(transcriber, "streaming", False) else None  # sherpa: decode while speaking
-        self.segmenter = build_segmenter(cfg, vad, "dial", engine)
+        # sherpa also reports the words while they are spoken, so every digit can be answered at once
+        self.segmenter = build_segmenter(cfg, vad, "dial", engine,
+                                         on_partial=lambda stream, text: self.service.handle_partial(stream, text))
         output = OcOutput(responder, lambda: self.ctx, float(cfg.get("dial.dedupe_seconds", 5)))
         self.packets = 0
         self.no_audio_warned = False
@@ -167,6 +177,7 @@ class VoiceSession:
             run_live(
                 self.source, self.segmenter, self.service.handle_utterance, self._stop,
                 max_lag_seconds=self._max_lag, max_pending=self._max_pending,
+                interim=self.service.interim_hook(),
             )
         except Exception:
             log.exception("Voice session for OC %s failed", self.ctx.oc_ip)
@@ -291,8 +302,10 @@ class VoiceServer:
             log.warning("[OC %s] Voice session closed: NO audio packets were received. Check that the OC sends RTP to "
                         "UDP port %d of this machine (firewall, port, IP).", key, self._port)
         else:
-            log.info("[OC %s] Voice session closed: %d audio packets, %d phrases heard, %d number(s) sent (%d active)",
-                     key, session.packets, session.service.phrases_heard, session.output.numbers_sent, self.session_count())
+            digits = f", {session.output.digits_sent} single digit(s)" if session.output.digits_sent else ""
+            log.info("[OC %s] Voice session closed: %d audio packets, %d phrases heard, %d number(s) sent%s (%d active)",
+                     key, session.packets, session.service.phrases_heard, session.output.numbers_sent, digits,
+                     self.session_count())
 
     def _lookup(self, ip: str) -> VoiceSession | None:
         with self._lock:

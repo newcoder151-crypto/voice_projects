@@ -13,10 +13,12 @@ Everything (hosts, ports, paths, model names, limits) is in `config/settings.yam
 
 | Spoken | UDP message sent |
 |---|---|
-| `Dial 8783987359 Connect` | `018783987359` (opcode `01` + the number) |
-| `Dial 8783987359` (no Connect) | `018783987359`, sent after `number_timeout_seconds` (3 s) of silence |
+| `Dial 8783987359 Connect` | `018783987359` (opcode `01` + the number), as before. In addition `dial.digits` sends `018`, `017`, `018` ... one message per digit |
+| `Dial 8783987359` (no Connect) | `018783987359`, sent after `number_timeout_seconds` (3 s) of silence. The digits do not wait for it |
 | `Disconnect` | `02` (opcode `02`) |
 
+- **Digits one by one (`dial.digits`, on by default).** A second thread sends every digit as its own UDP message (`dial.opcodes.digit` + the digit, shape in `dial.udp.digit_template`) or, for `./start.sh server`, its own response to the OC with a one-digit Dial Number. The whole number is still sent in the usual format; the digits are extra. The same digit twice (`5 5`) is sent twice. `Connect`, any other word and the silence timeout only end the digit stream; nothing waits for them. The whole number (and a hang-up) is always sent after the digits heard before it: it waits for the digit queue to empty, at most `dial.digits.max_wait_seconds` (1 s).
+- **How a digit leaves before the phrase is finished (Whisper).** Whisper decodes a phrase only once it ends, so while you are still speaking the audio so far is decoded again every `dial.digits.interim_seconds` (0.4 s) on its own thread. A digit is sent when two decodes in a row agree on it, because Whisper often changes earlier words as more audio arrives and a sent digit cannot be taken back. The end-of-phrase result then sends only the digits not sent yet. Set `interim_seconds: 0` to turn the interim decoding off: the digits then go out one by one right after the phrase is decoded. The interim decodes share the one GPU model with the final decode, so a very small `interim_seconds` can delay the final result by one interim decode (`dial.live.min_silence_ms` and `asr.model_name` are the other levers for speed).
 - The number may be spoken in several pieces ("Dial 87839" ... "87359 Connect"). It ends at `Connect`, at any other word, after the silence timeout, or after `send_after_digits` digits if you set that.
 - `double nine`, `triple five`, `oh`/`zero` and numerals (`98765 43210`) are understood. Spoken tens ("ninety eight") are not.
 - `Disconnect` also drops a number that was still being collected. The same number can be dialled again right after a disconnect; the same message twice within `dedupe_seconds` is sent once.

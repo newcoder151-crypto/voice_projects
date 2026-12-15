@@ -30,3 +30,6 @@ class Utterance:
     backlog_s: float = 0.0
     # Streaming recognition (asr.backend: sherpa): the recogniser already heard this phrase while it was spoken.
     stream: Any = None
+    # Which phrase this is (1, 2, 3 ... counted by the live segmenter). The interim decoder that sends digits while the
+    # phrase is still being spoken uses it to tell the end-of-phrase result which digits were already sent.
+    phrase: int = 0

@@ -3,8 +3,11 @@
 Spoken protocol:   Dial <digits> [Connect]      -> a number to dial (Connect is optional)
                    Disconnect                    -> hang up
 
-The number may be spoken over several phrases. It ends at "connect", at any other word, when the
-speaker stops for `number_timeout_seconds`, or when `send_after_digits` digits were heard.
+Two ways to send the number:
+  * send_each_digit=False: the number is collected and sent as ONE action. It ends at "connect", at any other
+    word, when the speaker stops for `number_timeout_seconds`, or when `send_after_digits` digits were heard.
+  * send_each_digit=True: every digit is sent the moment it is heard, as its own "digit" action. Nothing waits:
+    "connect", any other word or the silence timeout only END the number (they send nothing).
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DialAction:
-    kind: str                 # "dial" | "disconnect"
+    kind: str                 # "dial" | "digit" | "disconnect"
     number: str | None = None
     reason: str = ""
 
@@ -39,6 +42,7 @@ class DialSession:
         send_after_digits: int | None = None,
         max_digits_per_second: float | None = 6.0,
         min_confidence: float | None = None,
+        send_each_digit: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._lexer = lexer
@@ -50,6 +54,7 @@ class DialSession:
         self._send_after = send_after_digits
         self._max_rate = max_digits_per_second
         self._min_confidence = min_confidence
+        self.each_digit = send_each_digit
         self._clock = clock
         self._reset()
 
@@ -75,9 +80,15 @@ class DialSession:
         return max(0.0, self._started + self._dial_timeout - self._clock())
 
     # ---- input
+    def tokens(self, text: str):
+        return self._lexer.tokens(text)
+
     def feed(self, text: str, seconds: float | None = None, confidence: float | None = None) -> list[DialAction]:
         """Process one transcribed phrase. `seconds` is how long it was spoken, `confidence` 0..1."""
-        tokens = self._lexer.tokens(text)
+        return self.feed_tokens(self._lexer.tokens(text), seconds, confidence)
+
+    def feed_tokens(self, tokens, seconds: float | None = None, confidence: float | None = None) -> list[DialAction]:
+        """Process the tokens of (a part of) a phrase. A phrase may arrive in several parts while it is still spoken."""
         has_command = any(t.kind in ("dial", "connect", "disconnect") for t in tokens)
         has_digits = any(t.kind == "digits" for t in tokens)
         if not has_command and not (self.collecting and has_digits):
@@ -85,7 +96,7 @@ class DialSession:
             return self._other_words(tokens) if self.collecting else []
         if self._min_confidence is not None and confidence is not None and confidence < self._min_confidence:
             log.info("Ignored a phrase with a dial command: Whisper was only %.2f sure (dial.min_confidence is %.2f): %r",
-                     confidence, self._min_confidence, text)
+                     confidence, self._min_confidence, " ".join(t.value for t in tokens))
             return []
         actions: list[DialAction] = []
         now = self._clock()
@@ -105,6 +116,9 @@ class DialSession:
             elif token.kind == "digits":
                 if not self.collecting:
                     continue  # digits are only meaningful after "dial"
+                if self.each_digit:
+                    actions += self._digits_now(token.value, now)
+                    continue
                 if not seconds:
                     self._time_known = False
                 elif not counted_time:
@@ -119,6 +133,24 @@ class DialSession:
                     actions += self._finish(f"{self._send_after} digits heard")
             elif self.collecting:
                 actions += self._word_while_collecting(token.value)
+        return actions
+
+    def _digits_now(self, value: str, now: float) -> list[DialAction]:
+        """send_each_digit: one action per digit, at once. Nothing is held back until the number is complete."""
+        actions: list[DialAction] = []
+        for digit in value:
+            if not self.collecting:
+                break  # the number ended (too long, or send_after_digits reached) in the middle of this token
+            self._digits += digit
+            self._last_activity = now
+            if len(self._digits) > self._max:
+                log.info("Stopped sending digits: more than %d digits were spoken (the first %d were already sent)",
+                         self._max, self._max)
+                self._reset()
+                break
+            actions.append(DialAction("digit", number=digit, reason=f"digit {len(self._digits)} heard"))
+            if self._send_after and len(self._digits) >= self._send_after:
+                self._reset()
         return actions
 
     def _word_while_collecting(self, word: str) -> list[DialAction]:
@@ -160,8 +192,8 @@ class DialSession:
     def _finish(self, reason: str) -> list[DialAction]:
         number, seconds, time_known = self._digits, self._seconds, self._time_known
         self._reset()
-        if not number:
-            return []
+        if not number or self.each_digit:
+            return []  # send_each_digit: the digits were already sent one by one; the number just ends here
         if not self._min <= len(number) <= self._max:
             log.info("Ignored %r: %d digits is outside %d-%d", number, len(number), self._min, self._max)
             return []

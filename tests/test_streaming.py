@@ -84,12 +84,16 @@ def test_dial_service_finishes_the_stream_instead_of_decoding_the_audio_again():
             self.arrays += 1
             return []
 
-    sent = []
+    sent, digits = [], []
 
     class Out:
         def dial(self, number, reason):
             sent.append(number)
             return number
+
+        def digit(self, digit, reason):  # the shipped config also sends every digit on its own thread (dial.digits)
+            digits.append(digit)
+            return digit
 
         def disconnect(self, reason):
             return "dc"
@@ -103,7 +107,9 @@ def test_dial_service_finishes_the_stream_instead_of_decoding_the_audio_again():
     service = DialService(Config.load(ROOT / "config" / "settings.yaml"), engine, output=Out())
     stream = SherpaStream(handle=object())
     service.handle_utterance(Utterance(audio=np.zeros(16000, np.float32), start=0.0, end=1.0, stream=stream))
-    assert engine.finished == [stream] and engine.arrays == 0 and sent == ["12345"]
+    service.wait_digits()
+    assert engine.finished == [stream] and engine.arrays == 0 and sent == ["12345"] and digits == list("12345")
+    service.close()
 
 
 class _Result:

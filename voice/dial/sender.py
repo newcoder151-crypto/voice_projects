@@ -29,10 +29,12 @@ class UdpSender:
         self._address = address
         self._sock = None if dry_run else socket.socket(family, socktype, proto)
 
-    def send(self, message: str) -> bool:
-        """Send one message. Returns False if the same message was sent a moment ago."""
+    def send(self, message: str, dedupe: bool = True) -> bool:
+        """Send one message. Returns False if the same message was sent a moment ago.
+
+        dedupe=False always sends (a number such as 55 sends the digit 5 twice in a row)."""
         now = self._clock()
-        last = self._last_sent.get(message)
+        last = self._last_sent.get(message) if dedupe else None
         if last is not None and now - last < self._dedupe:
             log.info("Skipping duplicate message %s (sent %.1fs ago)", message, now - last)
             return False
@@ -42,7 +44,8 @@ class UdpSender:
         else:
             self._sock.sendto(payload, self._address)
             log.info("Sent %r to %s", payload, self._target)
-        self._last_sent[message] = now
+        if dedupe:
+            self._last_sent[message] = now
         return True
 
     def forget_recent(self) -> None:

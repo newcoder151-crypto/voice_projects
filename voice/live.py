@@ -62,6 +62,14 @@ class LiveSegmenter:
         self._speaking = False
         self._start_time = 0.0
         self._index = 0
+        self._phrase = 0
+
+    def snapshot(self) -> tuple[int, np.ndarray] | None:
+        """(phrase number, audio so far) of the phrase being spoken right now, or None. Safe to call from another thread."""
+        if not self._speaking:
+            return None
+        frames, phrase = list(self._buffer), self._phrase
+        return (phrase, np.concatenate(frames)) if frames else None
 
     @property
     def speaking(self) -> bool:
@@ -85,6 +93,7 @@ class LiveSegmenter:
 
         if not self._speaking:
             if event == "start":
+                self._phrase += 1
                 self._speaking = True
                 self._t_speech_start = self._clock()
                 self._preroll_used = len(self._preroll)
@@ -128,7 +137,7 @@ class LiveSegmenter:
             "speech_end_est": closed_at - trailing_frames * self._frame_sec,
             "vad_end": closed_at,
         }
-        return [Utterance(audio=audio, start=self._start_time, end=end_time, marks=marks)]
+        return [Utterance(audio=audio, start=self._start_time, end=end_time, marks=marks, phrase=self._phrase)]
 
 
 class StreamingLiveSegmenter(LiveSegmenter):
@@ -138,10 +147,19 @@ class StreamingLiveSegmenter(LiveSegmenter):
     carries the stream (utterance.stream), so only the last fraction of a second is left to decode at the end.
     """
 
-    def __init__(self, *args, engine, **kwargs):
+    def __init__(self, *args, engine, on_partial=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._engine = engine
+        self._on_partial = on_partial   # called as on_partial(stream, text_so_far) whenever the recogniser decoded more
         self._stream = None
+
+    def _report_partial(self, decoded) -> None:
+        if not decoded or self._on_partial is None or self._stream is None:
+            return
+        try:
+            self._on_partial(self._stream, self._engine.partial_text(self._stream))
+        except Exception:  # noqa: BLE001  the audio thread must never die because of this
+            log.exception("Acting on a partly recognised phrase failed")
 
     def reset(self) -> None:
         self._engine.discard(self._stream)
@@ -153,9 +171,11 @@ class StreamingLiveSegmenter(LiveSegmenter):
         out = super().feed(frame)
         if not was_speaking and self._speaking:      # a phrase just started: give the recogniser the pre-roll too
             self._stream = self._engine.begin()
-            self._engine.feed(self._stream, np.concatenate(self._buffer))
+            self._report_partial(self._engine.feed(self._stream, np.concatenate(self._buffer)))
         elif was_speaking and self._stream is not None:
-            self._engine.feed(self._stream, frame)   # the last frame of a phrase is part of it
+            decoded = self._engine.feed(self._stream, frame)   # the last frame of a phrase is part of it
+            if not out:
+                self._report_partial(decoded)
         return self._attach(out)
 
     def flush(self) -> list[Utterance]:
@@ -173,8 +193,8 @@ class StreamingLiveSegmenter(LiveSegmenter):
 
 
 def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str | None = None,
-                    engine=None) -> LiveSegmenter:
-    kwargs = {"engine": engine} if engine is not None else {}
+                    engine=None, on_partial=None) -> LiveSegmenter:
+    kwargs = {"engine": engine, "on_partial": on_partial} if engine is not None else {}
     return (StreamingLiveSegmenter if engine is not None else LiveSegmenter)(
         vad=vad or build_streaming_vad(cfg, project),
         sample_rate=int(cfg.get("live.sample_rate", 16000)),
@@ -188,6 +208,20 @@ def build_segmenter(cfg: Config, vad: StreamingVAD | None = None, project: str |
     )
 
 
+def _interim_loop(segmenter: LiveSegmenter, callback, interval: float, done: threading.Event, stop: threading.Event) -> None:
+    """Every `interval` seconds hand the audio of the phrase being spoken to `callback(phrase, audio)` (own thread)."""
+    seen: tuple[int, int] = (0, 0)
+    while not done.wait(interval) and not stop.is_set():
+        snap = segmenter.snapshot()
+        if snap is None or (snap[0], len(snap[1])) == seen:
+            continue                      # nothing is being spoken, or nothing new since the last look
+        seen = (snap[0], len(snap[1]))
+        try:
+            callback(*snap)
+        except Exception:  # noqa: BLE001  a failed interim decode must never stop the live pipeline
+            log.exception("Interim recognition failed")
+
+
 def run_live(
     source: AudioSource,
     segmenter: LiveSegmenter,
@@ -196,6 +230,7 @@ def run_live(
     meter: LiveMeter | None = None,
     max_lag_seconds: float = 0.0,
     max_pending: int = 8,
+    interim: tuple[Callable[[int, np.ndarray], None], float] | None = None,
 ) -> None:
     """Capture on this thread, run the handler (ASR etc.) on a worker so audio is never missed.
 
@@ -235,6 +270,12 @@ def run_live(
 
     thread = threading.Thread(target=worker, name="live-handler", daemon=True)
     thread.start()
+    interim_stop = threading.Event()
+    interim_thread = None
+    if interim is not None and interim[1] > 0:
+        interim_thread = threading.Thread(target=_interim_loop, args=(segmenter, interim[0], interim[1], interim_stop, stop),
+                                          name="live-interim", daemon=True)
+        interim_thread.start()
     backlog = getattr(source, "backlog_seconds", None)
     try:
         for frame in source.frames():
@@ -254,6 +295,9 @@ def run_live(
         for utterance in segmenter.flush():
             enqueue(utterance)
     finally:
+        interim_stop.set()
+        if interim_thread is not None:
+            interim_thread.join(timeout=5)
         source.close()
         pending.put(None)
         thread.join()
@@ -263,7 +307,7 @@ def run_live(
 
 def run_live_from_config(
     cfg: Config, handler: Callable[[Utterance], None], stop: threading.Event, project: str | None = None,
-    engine=None,
+    engine=None, on_partial=None, interim=None,
 ) -> None:
     meter = None
     if cfg.get("progress.live_meter", True) and sys.stderr.isatty():
@@ -271,9 +315,9 @@ def run_live_from_config(
         set_active_meter(meter)
     try:
         run_live(
-            build_source(cfg, project, stop), build_segmenter(cfg, None, project, engine), handler, stop, meter,
+            build_source(cfg, project, stop), build_segmenter(cfg, None, project, engine, on_partial), handler, stop, meter,
             max_lag_seconds=float(cfg.get("live.max_lag_seconds", 1.5)),
-            max_pending=int(cfg.get("live.max_pending_phrases", 8)),
+            max_pending=int(cfg.get("live.max_pending_phrases", 8)), interim=interim,
         )
     finally:
         set_active_meter(None)
